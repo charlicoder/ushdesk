@@ -31,7 +31,10 @@ interface SalesLineRow {
   itemCategory: ItemCategoryKey;
   itemLabel: 'Spa' | 'Voucher' | 'Course';
   paymentType: PaymentTypeKey;
-  description: string;
+  therapists: string;          // Joined therapist names (for search / CSV)
+  therapistList: string[];     // Individual full therapist names (one per line in UI)
+  description: string;         // Joined description (for search / CSV)
+  descriptionLines: string[];  // Individual lines (one service per line + add-ons + extra minutes)
   qty: number;
   cost: number;
   disc: number;
@@ -141,6 +144,166 @@ function classifyBooking(b: Booking): { itemCategory: ItemCategoryKey; itemLabel
   return { itemCategory: 'spa', itemLabel: 'Spa', paymentType };
 }
 
+function extractTherapistList(b: Booking, raw: Record<string, any>): string[] {
+  const seen = new Set<string>();
+  const names: string[] = [];
+  const push = (val: unknown) => {
+    const s = String(val ?? '').trim();
+    if (!s) return;
+    const key = s.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    names.push(s);
+  };
+  const pushObj = (obj: any) => {
+    if (!obj || typeof obj !== 'object') return;
+    const full =
+      obj.full_name ||
+      obj.name ||
+      obj.therapist_name ||
+      [obj.first_name, obj.last_name].filter(Boolean).join(' ').trim();
+    push(full);
+  };
+
+  // 1. Therapist completion ledger (authoritative for completed bookings)
+  if (Array.isArray(raw.completed_therapist_services)) {
+    for (const item of raw.completed_therapist_services) {
+      push(item?.therapist_name);
+      pushObj(item?.therapist_data);
+    }
+  }
+
+  // 2. Sessions (primary, secondary, tertiary therapists)
+  const sessions = Array.isArray(raw.sessions) ? raw.sessions : [];
+  for (const sess of sessions) {
+    push(sess?.therapist_name);
+    pushObj(sess?.therapist_data);
+    push(sess?.secondary_therapist_name);
+    pushObj(sess?.secondary_therapist_data);
+    push(sess?.tertiary_therapist_name);
+    pushObj(sess?.tertiary_therapist_data);
+  }
+
+  // 3. Top-level booking therapist fields
+  push(b.therapist_name);
+  push(raw.therapist_name);
+  pushObj(raw.therapist_data);
+  push(raw.secondary_therapist_name);
+  pushObj(raw.secondary_therapist_data);
+  push(raw.tertiary_therapist_name);
+  pushObj(raw.tertiary_therapist_data);
+
+  return names;
+}
+
+function buildBookingDescriptionLines(b: Booking, raw: Record<string, any>, itemCategory: ItemCategoryKey): string[] {
+  const sessions = Array.isArray(raw.sessions) ? raw.sessions : [];
+  const rawSvcs = Array.isArray(raw.services) && raw.services.length > 0
+    ? raw.services
+    : Array.isArray(b.services) && b.services.length > 0
+    ? b.services
+    : [];
+
+  // 1. Check if this booking is a packaged service
+  const firstSessSvc = sessions[0]?.services?.[0];
+  const firstSvc = rawSvcs[0];
+  const isPackage = Boolean(
+    raw.voucher_data?.is_package ||
+    raw.service_data?.is_packaged_services ||
+    raw.service_data?.is_packaged ||
+    firstSvc?.package_id ||
+    firstSvc?.package_name ||
+    firstSvc?.service_data?.is_packaged_services ||
+    firstSvc?.service_data?.package_name ||
+    firstSessSvc?.package_id ||
+    firstSessSvc?.package_name ||
+    firstSessSvc?.service_data?.is_packaged_services ||
+    firstSessSvc?.service_data?.package_name
+  );
+  const packageName = String(
+    raw.package_name ||
+    raw.voucher_data?.package_name ||
+    firstSvc?.package_name ||
+    firstSvc?.service_data?.package_name ||
+    firstSessSvc?.package_name ||
+    firstSessSvc?.service_data?.package_name ||
+    raw.service_data?.package_name ||
+    (isPackage ? (raw.service_data?.name || b.service_name || '') : '')
+  ).trim();
+
+  // Compute total extra minutes across booking / sessions
+  const sessExtraMins = sessions.reduce((sum: number, s: any) => sum + (Number(s?.extra_minutes ?? 0) || 0), 0);
+  const topExtraMins = Number(raw.extra_minutes ?? b.extra_minutes ?? 0) || 0;
+  const totalExtraMins = sessExtraMins > 0 ? sessExtraMins : topExtraMins;
+
+  if (isPackage && packageName) {
+    const lines = [packageName];
+    if (totalExtraMins > 0) lines.push(`+ Extra Time (+${totalExtraMins}m)`);
+    return lines;
+  }
+
+  // 2. Collect all service names (each service on its own row)
+  const svcNames: string[] = [];
+  const seenSvcs = new Set<string>();
+  const pushSvc = (val: unknown) => {
+    const s = String(val ?? '').trim();
+    if (!s) return;
+    const k = s.toLowerCase();
+    if (seenSvcs.has(k)) return;
+    seenSvcs.add(k);
+    svcNames.push(s);
+  };
+  for (const sess of sessions) {
+    if (Array.isArray(sess?.services) && sess.services.length > 0) {
+      for (const sv of sess.services) {
+        pushSvc(sv?.service_data?.name || sv?.service_name || sv?.name);
+      }
+    } else if (sess?.service_name) {
+      pushSvc(sess.service_name);
+    }
+  }
+  for (const sv of rawSvcs) {
+    pushSvc(sv?.service_data?.name || sv?.service_name || sv?.name);
+  }
+  if (svcNames.length === 0) {
+    pushSvc(raw.service_data?.name || b.service_name || 'Spa Service');
+  }
+
+  // 3. Collect all add-on names (from sessions + top-level addons)
+  const addonNames: string[] = [];
+  const seenAddons = new Set<string>();
+  const pushAddon = (a: any) => {
+    const name = String(a?.name ?? a?.addon_name ?? '').trim();
+    if (!name) return;
+    const k = String(a?.id ?? a?.addon_id ?? name).trim().toLowerCase();
+    if (seenAddons.has(k)) return;
+    seenAddons.add(k);
+    addonNames.push(name);
+  };
+  for (const sess of sessions) {
+    if (Array.isArray(sess?.addons)) {
+      for (const a of sess.addons) pushAddon(a);
+    }
+  }
+  if (Array.isArray(raw.addons)) {
+    for (const a of raw.addons) pushAddon(a);
+  }
+
+  const courseName = String((b.course_data as any)?.course_name || (b.course_data as any)?.name || '').trim();
+  const lines: string[] =
+    itemCategory === 'course' && courseName
+      ? svcNames.map((n, idx) => (idx === 0 ? `${courseName} — ${n}` : n))
+      : [...svcNames];
+
+  if (addonNames.length > 0) {
+    lines.push(`+ Add-ons: ${addonNames.join(', ')}`);
+  }
+  if (totalExtraMins > 0) {
+    lines.push(`+ Extra Time (+${totalExtraMins}m)`);
+  }
+  return lines;
+}
+
 function expandCompletedBookings(bookings: Booking[]): SalesLineRow[] {
   const rows: SalesLineRow[] = [];
 
@@ -155,79 +318,51 @@ function expandCompletedBookings(bookings: Booking[]): SalesLineRow[] {
     const branchName = normalizeBranchName(b.branch_name || 'Other Branch') || 'Other Branch';
     const currency = b.currency || 'KWD';
     const bookingTotal = num(b.total_amount || b.total_price || b.service_price);
-    const bookingDisc = num(b.discount);
+    const bookingDisc = num(
+      b.discount ||
+      raw.discount ||
+      raw.pricing_details?.discount ||
+      raw.pricing_details?.discount_amount ||
+      0
+    );
+    // Original price before discount (arrangement + addons + extra minutes, or total + discount)
+    const origArr = num(raw.arrangement_price ?? b.service_price);
+    const origAddons = num(raw.addon_price ?? b.addon_price);
+    const origExtra = num(raw.price_for_extra_minutes ?? raw.extra_price ?? (b as any).price_for_extra_minutes ?? 0);
+    const origPartsSum = origArr + origAddons + origExtra;
+    const bookingCost =
+      bookingDisc > 0
+        ? Math.max(origPartsSum, bookingTotal + bookingDisc)
+        : (origPartsSum > 0 ? origPartsSum : bookingTotal);
 
     const { itemCategory, itemLabel, paymentType } = classifyBooking(b);
+    const therapistList = extractTherapistList(b, raw);
+    const therapists = therapistList.length > 0 ? therapistList.join(', ') : '—';
+    const descriptionLines = buildBookingDescriptionLines(b, raw, itemCategory);
+    const description = descriptionLines.join(' ');
 
-    // Expand multi-service bookings into one ledger row per service (like the old POS report)
-    const svcList = Array.isArray(b.services) && b.services.length > 0 ? b.services : [];
-
-    if (svcList.length > 0) {
-      const explicitPrices = svcList.map((sv: any) =>
-        num(sv.total_price ?? sv.price ?? sv.base_price ?? sv.service_data?.price ?? sv.service_data?.base_price),
-      );
-      const sumExplicit = explicitPrices.reduce((a, c) => a + c, 0);
-
-      svcList.forEach((sv: any, idx: number) => {
-        const desc = String(
-          sv.service_data?.name || sv.service_name || sv.name || b.service_name || 'Spa Service',
-        ).trim();
-        const lineTotal =
-          sumExplicit > 0
-            ? (bookingTotal > 0 ? (explicitPrices[idx] / sumExplicit) * bookingTotal : explicitPrices[idx])
-            : bookingTotal / svcList.length;
-        const lineDisc = idx === 0 ? bookingDisc : 0;
-
-        rows.push({
-          key: `${b.id}-svc-${idx}`,
-          bookingId: b.id,
-          dateIso: dIso,
-          dateDisplay,
-          document: docNo,
-          client,
-          branchName,
-          itemCategory,
-          itemLabel,
-          paymentType,
-          description: desc,
-          qty: 1,
-          cost: 0,
-          disc: lineDisc,
-          profitPct: 0,
-          total: lineTotal,
-          currency,
-        });
-      });
-    } else {
-      const voucherRef = String(raw.voucher_number || raw.gift_voucher_number || '').trim();
-      const courseName = String((b.course_data as any)?.course_name || (b.course_data as any)?.name || '').trim();
-      const desc =
-        itemCategory === 'voucher' && voucherRef
-          ? `Gift Voucher ${voucherRef} — ${b.service_name || 'Spa Service'}`
-          : itemCategory === 'course' && courseName
-          ? `${courseName} — ${b.service_name || 'Session'}`
-          : String(b.service_name || 'Spa Service').trim();
-
-      rows.push({
-        key: `${b.id}-main`,
-        bookingId: b.id,
-        dateIso: dIso,
-        dateDisplay,
-        document: docNo,
-        client,
-        branchName,
-        itemCategory,
-        itemLabel,
-        paymentType,
-        description: desc,
-        qty: 1,
-        cost: 0,
-        disc: bookingDisc,
-        profitPct: 0,
-        total: bookingTotal,
-        currency,
-      });
-    }
+    rows.push({
+      key: `${b.id}-main`,
+      bookingId: b.id,
+      dateIso: dIso,
+      dateDisplay,
+      document: docNo,
+      client,
+      branchName,
+      itemCategory,
+      itemLabel,
+      paymentType,
+      therapists,
+      therapistList,
+      description,
+      descriptionLines,
+      qty: 1,
+      cost: bookingCost,
+      disc: bookingDisc,
+      profitPct: 0,
+      total: bookingTotal,
+      currency,
+    });
   }
 
   // Sort by branch, then date ascending, then document ascending (just like the old ledger report)
@@ -369,7 +504,7 @@ export default function BookingSalesReportPage() {
       if (paySet.size > 0 && !paySet.has(r.paymentType)) return false;
       if (brSet.size > 0 && !brSet.has(r.branchName.toLowerCase())) return false;
       if (q) {
-        const hay = `${r.document} ${r.client} ${r.itemLabel} ${r.description} ${r.branchName}`.toLowerCase();
+        const hay = `${r.document} ${r.client} ${r.therapists} ${r.itemLabel} ${r.description} ${r.branchName}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -389,16 +524,17 @@ export default function BookingSalesReportPage() {
 
   // Group paginated rows by branch (preserving order, matching old report)
   const groupedPage = useMemo(() => {
-    const groups: Array<{ branch: string; rows: SalesLineRow[]; discSum: number; totalSum: number }> = [];
-    const map = new Map<string, { branch: string; rows: SalesLineRow[]; discSum: number; totalSum: number }>();
+    const groups: Array<{ branch: string; rows: SalesLineRow[]; costSum: number; discSum: number; totalSum: number }> = [];
+    const map = new Map<string, { branch: string; rows: SalesLineRow[]; costSum: number; discSum: number; totalSum: number }>();
     for (const r of paginatedRows) {
       let g = map.get(r.branchName);
       if (!g) {
-        g = { branch: r.branchName, rows: [], discSum: 0, totalSum: 0 };
+        g = { branch: r.branchName, rows: [], costSum: 0, discSum: 0, totalSum: 0 };
         map.set(r.branchName, g);
         groups.push(g);
       }
       g.rows.push(r);
+      g.costSum += r.cost;
       g.discSum += r.disc;
       g.totalSum += r.total;
     }
@@ -437,7 +573,7 @@ export default function BookingSalesReportPage() {
 
   // CSV Export
   const handleExportCsv = () => {
-    const headers = ['Branch', 'Date', 'Document', 'Client', 'Item', 'Description', 'Qty', 'Cost', 'Disc', 'Profit', 'Total'];
+    const headers = ['Branch', 'Date', 'Document', 'Client', 'Staff / Therapists', 'Item', 'Description', 'Qty', 'Cost', 'Disc', 'Profit', 'Total'];
     const esc = (v: unknown) => {
       const s = String(v ?? '');
       return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
@@ -450,6 +586,7 @@ export default function BookingSalesReportPage() {
           r.dateDisplay,
           r.document,
           r.client,
+          r.therapists,
           r.itemLabel,
           r.description,
           fmtQty(r.qty),
@@ -708,6 +845,7 @@ export default function BookingSalesReportPage() {
                 <th className="py-2 px-2.5 whitespace-nowrap">Date</th>
                 <th className="py-2 px-2.5 whitespace-nowrap">Document</th>
                 <th className="py-2 px-2.5 whitespace-nowrap">Client</th>
+                <th className="py-2 px-2.5 whitespace-nowrap">Staff / Therapists</th>
                 <th className="py-2 px-2.5 whitespace-nowrap">Item</th>
                 <th className="py-2 px-2.5 whitespace-nowrap">Description</th>
                 <th className="py-2 px-2.5 whitespace-nowrap text-right">Qty</th>
@@ -720,7 +858,7 @@ export default function BookingSalesReportPage() {
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan={10} className="py-16 text-center text-[#666666]">
+                  <td colSpan={11} className="py-16 text-center text-[#666666]">
                     <div className="inline-flex items-center gap-2">
                       <Loader2 className="h-4 w-4 animate-spin text-[#543C30]" />
                       <span>Loading completed booking sales…</span>
@@ -729,7 +867,7 @@ export default function BookingSalesReportPage() {
                 </tr>
               ) : groupedPage.length === 0 ? (
                 <tr>
-                  <td colSpan={10} className="py-16 text-center text-[#777777]">
+                  <td colSpan={11} className="py-16 text-center text-[#777777]">
                     No completed bookings found for the selected date range and filters.
                   </td>
                 </tr>
@@ -739,7 +877,7 @@ export default function BookingSalesReportPage() {
                     {/* Branch Section Header */}
                     <tr>
                       <td
-                        colSpan={10}
+                        colSpan={11}
                         className="pt-5 pb-2 px-2.5 text-[14px] font-bold text-[#1A1A1A]"
                       >
                         {group.branch}
@@ -750,10 +888,10 @@ export default function BookingSalesReportPage() {
                     {group.rows.map((r) => (
                       <tr
                         key={r.key}
-                        className="hover:bg-[#FAF7F5] transition-colors text-[#333333]"
+                        className="hover:bg-[#FAF7F5] transition-colors text-[#333333] align-top border-b border-[#F2F2F2]"
                       >
-                        <td className="py-1.5 px-2.5 whitespace-nowrap tabular-nums">{r.dateDisplay}</td>
-                        <td className="py-1.5 px-2.5 whitespace-nowrap font-mono text-[12px]">
+                        <td className="py-2 px-2.5 whitespace-nowrap tabular-nums">{r.dateDisplay}</td>
+                        <td className="py-2 px-2.5 whitespace-nowrap font-mono text-[12px]">
                           {r.bookingId ? (
                             <button
                               type="button"
@@ -767,26 +905,54 @@ export default function BookingSalesReportPage() {
                             r.document
                           )}
                         </td>
-                        <td className="py-1.5 px-2.5 max-w-[165px] truncate" title={r.client}>
+                        <td className="py-2 px-2.5 max-w-[155px] truncate" title={r.client}>
                           {r.client}
                         </td>
-                        <td className="py-1.5 px-2.5 whitespace-nowrap">{r.itemLabel}</td>
-                        <td className="py-1.5 px-2.5 max-w-[280px] truncate" title={r.description}>
-                          {r.description}
+                        <td className="py-2 px-2.5 whitespace-nowrap">
+                          {r.therapistList.length > 0 ? (
+                            <div className="space-y-0.5 leading-snug">
+                              {r.therapistList.map((name, tIdx) => (
+                                <div key={`${r.key}-t-${tIdx}`}>{name}</div>
+                              ))}
+                            </div>
+                          ) : (
+                            '—'
+                          )}
                         </td>
-                        <td className="py-1.5 px-2.5 text-right whitespace-nowrap tabular-nums">
+                        <td className="py-2 px-2.5 whitespace-nowrap">{r.itemLabel}</td>
+                        <td className="py-2 px-2.5 min-w-[220px]">
+                          <div className="space-y-0.5 leading-snug">
+                            {r.descriptionLines.map((line, dIdx) => {
+                              const isMeta = line.startsWith('+ Add-ons:') || line.startsWith('+ Extra Time');
+                              return (
+                                <div
+                                  key={`${r.key}-d-${dIdx}`}
+                                  className={isMeta ? 'text-[11.5px] text-[#666666]' : 'font-medium text-[#222222]'}
+                                >
+                                  {line}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </td>
+                        <td className="py-2 px-2.5 text-right whitespace-nowrap tabular-nums">
                           {fmtQty(r.qty)}
                         </td>
-                        <td className="py-1.5 px-2.5 text-right whitespace-nowrap tabular-nums">
+                        <td className="py-2 px-2.5 text-right whitespace-nowrap tabular-nums">
                           {fmtAmt(r.cost)}
                         </td>
-                        <td className="py-1.5 px-2.5 text-right whitespace-nowrap tabular-nums">
-                          {fmtAmt(r.disc)}
+                        <td
+                          className={cn(
+                            'py-2 px-2.5 text-right whitespace-nowrap tabular-nums',
+                            r.disc > 0 && 'font-semibold text-emerald-700',
+                          )}
+                        >
+                          {r.disc > 0 ? `-${fmtAmt(r.disc)}` : fmtAmt(0)}
                         </td>
-                        <td className="py-1.5 px-2.5 text-right whitespace-nowrap tabular-nums">
+                        <td className="py-2 px-2.5 text-right whitespace-nowrap tabular-nums">
                           {r.profitPct}%
                         </td>
-                        <td className="py-1.5 px-2.5 text-right whitespace-nowrap tabular-nums font-medium text-[#111111]">
+                        <td className="py-2 px-2.5 text-right whitespace-nowrap tabular-nums font-medium text-[#111111]">
                           {fmtAmt(r.total)}
                         </td>
                       </tr>
@@ -794,15 +960,17 @@ export default function BookingSalesReportPage() {
 
                     {/* Branch Subtotal */}
                     <tr className="border-t border-[#E5E5E5] bg-[#FAFAFA] text-[12px] font-semibold text-[#222222]">
-                      <td colSpan={5} className="py-1.5 px-2.5 text-right text-[#555555]">
+                      <td colSpan={6} className="py-1.5 px-2.5 text-right text-[#555555]">
                         Subtotal — {group.branch} ({group.rows.length})
                       </td>
                       <td className="py-1.5 px-2.5 text-right tabular-nums">
                         {fmtQty(group.rows.length)}
                       </td>
-                      <td className="py-1.5 px-2.5 text-right tabular-nums">0.000</td>
                       <td className="py-1.5 px-2.5 text-right tabular-nums">
-                        {fmtAmt(group.discSum)}
+                        {fmtAmt(group.costSum)}
+                      </td>
+                      <td className={cn('py-1.5 px-2.5 text-right tabular-nums', group.discSum > 0 && 'text-emerald-700')}>
+                        {group.discSum > 0 ? `-${fmtAmt(group.discSum)}` : fmtAmt(0)}
                       </td>
                       <td className="py-1.5 px-2.5 text-right tabular-nums">0%</td>
                       <td className="py-1.5 px-2.5 text-right tabular-nums font-bold">
@@ -818,7 +986,7 @@ export default function BookingSalesReportPage() {
             {!loading && filteredRows.length > 0 && (
               <tfoot>
                 <tr className="border-t-2 border-[#333333] bg-[#F6F6F6] text-[13px] font-bold text-[#111111]">
-                  <td colSpan={5} className="py-2.5 px-2.5">
+                  <td colSpan={6} className="py-2.5 px-2.5">
                     Grand Total ({filteredRows.length.toLocaleString()} items)
                   </td>
                   <td className="py-2.5 px-2.5 text-right tabular-nums">
@@ -827,8 +995,8 @@ export default function BookingSalesReportPage() {
                   <td className="py-2.5 px-2.5 text-right tabular-nums">
                     {fmtAmt(grandTotals.cost)}
                   </td>
-                  <td className="py-2.5 px-2.5 text-right tabular-nums">
-                    {fmtAmt(grandTotals.disc)}
+                  <td className={cn('py-2.5 px-2.5 text-right tabular-nums', grandTotals.disc > 0 && 'text-emerald-700')}>
+                    {grandTotals.disc > 0 ? `-${fmtAmt(grandTotals.disc)}` : fmtAmt(0)}
                   </td>
                   <td className="py-2.5 px-2.5 text-right tabular-nums">0%</td>
                   <td className="py-2.5 px-2.5 text-right tabular-nums">

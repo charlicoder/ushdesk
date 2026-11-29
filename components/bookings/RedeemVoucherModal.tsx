@@ -112,6 +112,7 @@ interface ApiAddOn {
   id: string;
   name: string;
   price?: string | number;
+  discountedPrice?: string | number;
   duration_minutes?: number;
 }
 
@@ -201,6 +202,7 @@ export interface VoucherSession {
   startTime: string; // "10:00 AM" or "10:00"
   totalDuration: number;
   sessionPrice: number;
+  discountedSessionPrice?: number;
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -607,8 +609,9 @@ interface GiftedService {
   name: string;
   duration: number;
   price: unknown;
+  discountedPrice?: unknown;
   addons: ApiAddOn[];
-  extra: { minutes: number; price: number };
+  extra: { minutes: number; price: number; discountedPrice?: number };
 }
 
 function mapAddons(raw: unknown): ApiAddOn[] {
@@ -617,6 +620,8 @@ function mapAddons(raw: unknown): ApiAddOn[] {
     name: String(a.name ?? a.addon_name ?? 'Add-on'),
     // Always use original pre-discount price so booking creation applies the voucher discount ONCE (no double-discounting).
     price: a.original_price ?? a.price ?? 0,
+    discountedPrice:
+      a.discounted_price != null && a.discounted_price !== '' ? a.discounted_price : undefined,
     duration_minutes: Number(a.duration_minutes ?? a.duration ?? 0) || 0,
   }));
 }
@@ -626,6 +631,7 @@ function mapAddons(raw: unknown): ApiAddOn[] {
  * Legacy single-service vouchers (no `services`) are returned as one entry.
  */
 function getVoucherServices(voucher: AnyRecord): GiftedService[] {
+  const hasDiscount = (parseFloat(String(voucher?.discount ?? 0)) || 0) > 0;
   // Services already used by earlier (partial) redemptions are no longer redeemable
   const usedIds = new Set<string>(
     (Array.isArray(voucher?.redemptions) ? voucher.redemptions : []).flatMap((r: AnyRecord) =>
@@ -642,42 +648,47 @@ function getVoucherServices(voucher: AnyRecord): GiftedService[] {
             addons: voucher?.addons,
             extra_time: voucher?.extra_time,
             price_for_extra_time: voucher?.price_for_extra_time,
+            discounted_price_for_extra_time: voucher?.discounted_price_for_extra_time,
           },
         ];
   const single = list.length === 1;
   return list
     .filter((e) => !usedIds.has(String(e.service_id ?? e.service_data?.id ?? '')))
-    .map((e, i) => ({
-    id: String(e.service_id ?? e.service_data?.id ?? `svc-${i}`),
-    name: firstTruthy(e.service_data?.name, e.service_data?.service_name, 'Spa Service'),
-    duration: parseInt(String(e.service_data?.duration_minutes ?? 0), 10) || 0,
-    // Always use original pre-discount price; the voucher discount is sent separately via bookingPayload.discount
-    // so the backend applies proportional discount ONCE without double-discounting.
-    price:
-      e.original_base_price ??
-      e.original_price ??
-      e.service_data?.original_price ??
-      e.service_data?.base_price ??
-      e.service_data?.price ??
-      e.service_data?.current_price ??
-      e.service_arrangement_data?.effective_price ??
-      e.service_arrangement_data?.price ??
-      e.base_price ??
-      e.price ??
-      (single ? voucher?.total_amount : undefined),
-    addons: mapAddons(e.addons),
-    extra: {
-      minutes: Number(e.extra_time) > 0 ? Number(e.extra_time) : 0,
-      price:
-        parseFloat(
-          String(
-            e.original_price_for_extra_time ??
-              e.price_for_extra_time ??
-              0
-          )
-        ) || 0,
-    },
-  }));
+    .map((e, i) => {
+      const origExtra = parseFloat(String(e.original_price_for_extra_time ?? e.price_for_extra_time ?? 0)) || 0;
+      const rawDiscExtra = e.discounted_price_for_extra_time ?? e.discounted_extra_price;
+      const discExtra =
+        hasDiscount && rawDiscExtra != null && rawDiscExtra !== '' && !isNaN(parseFloat(String(rawDiscExtra)))
+          ? parseFloat(String(rawDiscExtra))
+          : undefined;
+      const rawDiscPrice = e.discounted_price ?? e.service_data?.discounted_price;
+      return {
+        id: String(e.service_id ?? e.service_data?.id ?? `svc-${i}`),
+        name: firstTruthy(e.service_data?.name, e.service_data?.service_name, 'Spa Service'),
+        duration: parseInt(String(e.service_data?.duration_minutes ?? 0), 10) || 0,
+        // Always use original pre-discount price; the voucher discount is sent separately via bookingPayload.discount
+        // so the backend applies proportional discount ONCE without double-discounting.
+        price:
+          e.original_base_price ??
+          e.original_price ??
+          e.service_data?.original_price ??
+          e.service_data?.base_price ??
+          e.service_data?.price ??
+          e.service_data?.current_price ??
+          e.service_arrangement_data?.effective_price ??
+          e.service_arrangement_data?.price ??
+          e.base_price ??
+          e.price ??
+          (single ? voucher?.total_amount : undefined),
+        discountedPrice: hasDiscount && rawDiscPrice != null && rawDiscPrice !== '' ? rawDiscPrice : undefined,
+        addons: mapAddons(e.addons),
+        extra: {
+          minutes: Number(e.extra_time) > 0 ? Number(e.extra_time) : 0,
+          price: origExtra,
+          discountedPrice: discExtra,
+        },
+      };
+    });
 }
 
 /** Read-only list of what the gift voucher already covers: services, their add-ons and extra time. */
@@ -693,6 +704,7 @@ function VoucherCoverageList({
   packagePrice?: number | string;
 }) {
   const gifted = getVoucherServices(voucher);
+  const hasVoucherDiscount = (parseFloat(String(voucher?.discount ?? 0)) || 0) > 0;
   return (
     <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/5 divide-y divide-emerald-500/15 overflow-hidden">
       {gifted.map((g) => (
@@ -709,8 +721,13 @@ function VoucherCoverageList({
               <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 px-2.5 py-0.5 rounded-full shrink-0">
                 Included in Package
               </span>
-            ) : g.price != null ? (
-              <span className="text-xs font-extrabold text-emerald-600 dark:text-emerald-400 shrink-0">{fmt(g.price)} {currency}</span>
+            ) : (g.discountedPrice ?? g.price) != null ? (
+              <span className="text-xs font-extrabold text-emerald-600 dark:text-emerald-400 shrink-0">
+                {fmt(g.discountedPrice ?? g.price)} {currency}
+                {hasVoucherDiscount && g.discountedPrice != null && (
+                  <span className="ml-1 text-[10px] font-semibold">(discounted)</span>
+                )}
+              </span>
             ) : null}
           </div>
           {!isPackage && g.addons.map((a) => (
@@ -722,7 +739,12 @@ function VoucherCoverageList({
                   <p className="text-[11px] text-muted-foreground">Add-on{a.duration_minutes ? ` · ${a.duration_minutes} min` : ''}</p>
                 </div>
               </div>
-              <span className="text-xs font-bold text-foreground shrink-0">{fmt(a.price)} {currency}</span>
+              <span className="text-xs font-bold text-foreground shrink-0">
+                {fmt(hasVoucherDiscount && a.discountedPrice != null ? a.discountedPrice : a.price)} {currency}
+                {hasVoucherDiscount && a.discountedPrice != null && (
+                  <span className="ml-1 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">(discounted)</span>
+                )}
+              </span>
             </div>
           ))}
           {!isPackage && g.extra.minutes > 0 && (
@@ -734,7 +756,14 @@ function VoucherCoverageList({
                   <p className="text-[11px] text-muted-foreground">+{g.extra.minutes} min</p>
                 </div>
               </div>
-              {g.extra.price > 0 && <span className="text-xs font-bold text-foreground shrink-0">{fmt(g.extra.price)} {currency}</span>}
+              {(g.extra.discountedPrice ?? g.extra.price) > 0 && (
+                <span className="text-xs font-bold text-foreground shrink-0">
+                  {fmt(hasVoucherDiscount && g.extra.discountedPrice != null ? g.extra.discountedPrice : g.extra.price)} {currency}
+                  {hasVoucherDiscount && g.extra.discountedPrice != null && (
+                    <span className="ml-1 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">(discounted)</span>
+                  )}
+                </span>
+              )}
             </div>
           )}
         </React.Fragment>
@@ -744,6 +773,7 @@ function VoucherCoverageList({
           <span className="font-bold text-foreground">Package Total Price</span>
           <span className="font-mono font-black text-emerald-700 dark:text-emerald-300">
             {fmt(packagePrice)} {currency}
+            {hasVoucherDiscount && <span className="ml-1 font-sans text-[10px] font-semibold">(discounted)</span>}
           </span>
         </div>
       )}
@@ -1044,6 +1074,16 @@ function ServiceSessionBlock({
   const baseDuration = (service?.duration_minutes ?? 60) || 60;
   const totalDuration = baseDuration + addonsDuration + extra.minutes;
   const sessionPrice = servicePrice + addonsPrice + extra.price;
+  const discServicePrice =
+    !voucher?.__package && gifted.discountedPrice != null && gifted.discountedPrice !== '' && !isNaN(parseFloat(String(gifted.discountedPrice)))
+      ? parseFloat(String(gifted.discountedPrice))
+      : servicePrice;
+  const discAddonsPrice = blockAddons.reduce(
+    (s, a) => s + (parseFloat(String(a.discountedPrice ?? a.price ?? '0')) || 0),
+    0
+  );
+  const discExtraPrice = skipExtra ? 0 : (gifted.extra.discountedPrice ?? extra.price);
+  const discountedSessionPrice = discServicePrice + discAddonsPrice + discExtraPrice;
 
   // 2. Therapists: for multi-service vouchers re-load availability for exactly this service
   const { isAdmin: isBlockAdmin } = usePermissions();
@@ -1265,6 +1305,7 @@ function ServiceSessionBlock({
       startTime: selectedTimeSlot,
       totalDuration,
       sessionPrice,
+      discountedSessionPrice,
     };
   }, [
     service, gid, gifted.name, selectedRoomId, selectedTimeSlot, selectedTherapistId, selectedTherapist,
@@ -1627,6 +1668,28 @@ function UnifiedHomeVoucherSessionBlock({
     return svcsPrice + addonsPrice + extraTotals.price;
   }, [isPkg, voucher.total_amount, selectedGifted, selectedServices, addonsPrice, extraTotals.price]);
 
+  const discountedSessionPrice = useMemo(() => {
+    if (isPkg) {
+      return parseFloat(String(voucher.total_amount ?? 0)) || 0;
+    }
+    const svcsDisc = selectedGifted.reduce((sum, g) => {
+      const rawP = g.discountedPrice ?? g.price;
+      const gPrice = rawP != null && rawP !== '' && !isNaN(parseFloat(String(rawP))) ? parseFloat(String(rawP)) : null;
+      if (gPrice !== null) return sum + gPrice;
+      const sv = selectedServices.find((x) => String(x.id) === g.id);
+      return sum + (homePriceOfService(sv) ?? (parseFloat(String(sv?.base_price ?? '0')) || 0));
+    }, 0);
+    const addonsDisc = allSelectedAddons.reduce(
+      (s, a) => s + (parseFloat(String(a.discountedPrice ?? a.price ?? 0)) || 0),
+      0
+    );
+    const extraDisc = selectedGifted.reduce(
+      (sum, g) => sum + (g.extra?.discountedPrice ?? g.extra?.price ?? 0),
+      0
+    );
+    return svcsDisc + addonsDisc + extraDisc;
+  }, [isPkg, voucher.total_amount, selectedGifted, selectedServices, allSelectedAddons]);
+
   const targetServiceIdsKey = useMemo(() => {
     if (isPkg && pkgId) return pkgId;
     return selectedGifted.map((g) => g.id).join(',');
@@ -1846,6 +1909,7 @@ function UnifiedHomeVoucherSessionBlock({
       startTime: selectedTimeSlot,
       totalDuration,
       sessionPrice,
+      discountedSessionPrice,
     };
   }, [
     selectedServices,
@@ -2472,9 +2536,9 @@ function AddVoucherSessionModal({
                               +{a.duration_minutes} min
                             </span>
                           ) : null}
-                          {Number(a.price) > 0 && (
+                          {Number(a.discountedPrice ?? a.price) > 0 && (
                             <span className="text-[10px] font-semibold text-muted-foreground">
-                              ({fmt(a.price)} KWD)
+                              ({fmt(a.discountedPrice ?? a.price)} KWD{a.discountedPrice != null ? ' discounted' : ''})
                             </span>
                           )}
                         </div>
@@ -3846,7 +3910,16 @@ export function RedeemVoucherModal({
                                 Covered by Package
                               </span>
                             ) : (
-                              <span className="text-xs font-extrabold text-foreground">{fmt(sess.sessionPrice)} KWD</span>
+                              <span className="text-xs font-extrabold text-foreground">
+                                {fmt(sess.discountedSessionPrice ?? sess.sessionPrice)} KWD
+                                {(parseFloat(String(voucherProp?.discount ?? voucher?.discount ?? 0)) || 0) > 0 &&
+                                  sess.discountedSessionPrice != null &&
+                                  sess.discountedSessionPrice < sess.sessionPrice && (
+                                    <span className="ml-1 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                      (discounted)
+                                    </span>
+                                  )}
+                              </span>
                             )}
                             <button
                               type="button"
@@ -3931,7 +4004,13 @@ export function RedeemVoucherModal({
                   {isPackageVoucher ? 'Package Total Price' : `Total (${sessions.length} session${sessions.length > 1 ? 's' : ''})`}
                 </span>
                 <span className="text-sm font-extrabold text-foreground">
-                  {isPackageVoucher ? `${fmt(voucherAmount)} KWD` : `${fmt(netPayablePrice)} KWD`}
+                  {isPackageVoucher
+                    ? `${fmt(voucherAmount)} KWD`
+                    : `${fmt(
+                        sessions.length > 0
+                          ? sessions.reduce((sum, s) => sum + (s.discountedSessionPrice ?? s.sessionPrice), 0)
+                          : netPayablePrice
+                      )} KWD`}
                 </span>
                 <span className="text-xs text-muted-foreground ml-1.5">({totalBookingDuration} min)</span>
               </div>
