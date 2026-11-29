@@ -325,15 +325,24 @@ function expandCompletedBookings(bookings: Booking[]): SalesLineRow[] {
       raw.pricing_details?.discount_amount ||
       0
     );
-    // Original price before discount (arrangement + addons + extra minutes, or total + discount)
-    const origArr = num(raw.arrangement_price ?? b.service_price);
-    const origAddons = num(raw.addon_price ?? b.addon_price);
-    const origExtra = num(raw.price_for_extra_minutes ?? raw.extra_price ?? (b as any).price_for_extra_minutes ?? 0);
+    // Original price before discount (must always equal Total + Discount, and never be smaller than Total)
+    const sessionsArr = Array.isArray(raw.sessions) ? raw.sessions : [];
+    const sessExtraSum = sessionsArr.reduce(
+      (sum: number, s: any) => sum + num(s?.price_for_extra_minutes ?? s?.extra_price ?? 0),
+      0,
+    );
+    const origArr = num(raw.arrangement_price ?? raw.pricing?.arrangement_price ?? b.service_price);
+    const origAddons = num(raw.addon_price ?? raw.pricing?.addon_price ?? b.addon_price);
+    const origExtra = num(
+      raw.price_for_extra_minutes ??
+      raw.pricing?.price_for_extra_minutes ??
+      raw.extra_price ??
+      (b as any).price_for_extra_minutes ??
+      sessExtraSum,
+    );
     const origPartsSum = origArr + origAddons + origExtra;
-    const bookingCost =
-      bookingDisc > 0
-        ? Math.max(origPartsSum, bookingTotal + bookingDisc)
-        : (origPartsSum > 0 ? origPartsSum : bookingTotal);
+    const expectedCost = bookingTotal + bookingDisc;
+    const bookingCost = Math.max(origPartsSum, expectedCost);
 
     const { itemCategory, itemLabel, paymentType } = classifyBooking(b);
     const therapistList = extractTherapistList(b, raw);
