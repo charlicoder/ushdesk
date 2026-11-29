@@ -11,7 +11,9 @@ import { PageHeader } from '@/components/dashboard/page-header';
 import { cn } from '@/lib/utils';
 import { authedFetch } from '@/lib/authedFetch';
 import { normalise, type Booking } from '@/components/bookings/BookingDetailPopup';
+import { BookingDetailModal } from '@/components/bookings/BookingDetailModal';
 import { normalizeBranchName } from '@/lib/branches';
+import { useAppSelector } from '@/store/hooks';
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -252,6 +254,7 @@ const PAYMENT_TYPE_OPTIONS: { key: PaymentTypeKey; label: string }[] = [
 // ── Page ───────────────────────────────────────────────────────────────────────
 
 export default function BookingSalesReportPage() {
+  const token = useAppSelector((s) => s.auth.token);
   const today = todayKw();
 
   // Default to current date (today)
@@ -262,6 +265,7 @@ export default function BookingSalesReportPage() {
   const [filters, setFilters] = useState<ReportFilters>(EMPTY_FILTERS);
   const [draftFilters, setDraftFilters] = useState<ReportFilters>(EMPTY_FILTERS);
   const [filterOpen, setFilterOpen] = useState(false);
+  const [detailBookingId, setDetailBookingId] = useState<string | null>(null);
 
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [branchOptions, setBranchOptions] = useState<string[]>([]);
@@ -749,7 +753,20 @@ export default function BookingSalesReportPage() {
                         className="hover:bg-[#FAF7F5] transition-colors text-[#333333]"
                       >
                         <td className="py-1.5 px-2.5 whitespace-nowrap tabular-nums">{r.dateDisplay}</td>
-                        <td className="py-1.5 px-2.5 whitespace-nowrap font-mono text-[12px]">{r.document}</td>
+                        <td className="py-1.5 px-2.5 whitespace-nowrap font-mono text-[12px]">
+                          {r.bookingId ? (
+                            <button
+                              type="button"
+                              onClick={() => setDetailBookingId(r.bookingId)}
+                              className="font-mono text-[12px] font-semibold text-primary hover:underline cursor-pointer text-left print:text-[#333333] print:no-underline"
+                              title="View booking details"
+                            >
+                              {r.document}
+                            </button>
+                          ) : (
+                            r.document
+                          )}
+                        </td>
                         <td className="py-1.5 px-2.5 max-w-[165px] truncate" title={r.client}>
                           {r.client}
                         </td>
@@ -1069,6 +1086,16 @@ export default function BookingSalesReportPage() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* ── Booking Details Popup Modal ── */}
+      {detailBookingId && (
+        <BookingDetailModal
+          bookingId={detailBookingId}
+          token={token || ''}
+          onClose={() => setDetailBookingId(null)}
+          onSuccess={() => void loadData()}
+        />
       )}
     </DashboardShell>
   );

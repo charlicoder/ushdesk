@@ -136,7 +136,7 @@ interface BranchOption {
   name: string;
 }
 
-type VoucherStatusKey = 'active' | 'redeemed' | 'partial_redeemed' | 'scheduled' | 'pending';
+type VoucherStatusKey = 'active' | 'redeemed' | 'partial_redeemed' | 'scheduled';
 type VoucherCategoryKey = 'physical' | 'digital';
 type PaymentThroughKey = 'ushspa' | 'ushweb' | 'ushdesk';
 type PaymentProviderKey = 'myfatoorah' | 'knet_pos';
@@ -328,7 +328,6 @@ const STATUS_OPTIONS: { key: VoucherStatusKey; label: string }[] = [
   { key: 'redeemed', label: 'Redeemed' },
   { key: 'partial_redeemed', label: 'Partially Redeemed' },
   { key: 'scheduled', label: 'Scheduled' },
-  { key: 'pending', label: 'Pending' },
 ];
 
 const PAYMENT_THROUGH_OPTIONS: { key: PaymentThroughKey; label: string }[] = [
@@ -365,9 +364,10 @@ export function VoucherSalesReportTab() {
     setLoading(true);
     setError(null);
     try {
+      const excludeQuery = 'exclude_statuses=pending,payment_pending,created,cancelled,canceled';
       const [branchRes, firstVoucherRes] = await Promise.all([
         authedFetch('/api/v1/branches/?page_size=200').catch(() => null),
-        authedFetch('/booknpay/api/v1/vouchers/?page=1&page_size=1000'),
+        authedFetch(`/booknpay/api/v1/vouchers/?page=1&page_size=1000&${excludeQuery}`),
       ]);
 
       // Parse branches
@@ -400,7 +400,7 @@ export function VoucherSalesReportTab() {
         const restPromises: Promise<FullVoucher[]>[] = [];
         for (let p = 2; p <= Math.min(totalPages, 20); p++) {
           restPromises.push(
-            authedFetch(`/booknpay/api/v1/vouchers/?page=${p}&page_size=1000`)
+            authedFetch(`/booknpay/api/v1/vouchers/?page=${p}&page_size=1000&${excludeQuery}`)
               .then((r) => (r.ok ? r.json() : { data: [] }))
               .then((j) => (Array.isArray(j) ? j : (j?.data ?? j?.results ?? [])))
               .catch(() => []),
@@ -461,9 +461,14 @@ export function VoucherSalesReportTab() {
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [vouchers]);
 
-  // Pre-computed enriched rows
+  // Pre-computed enriched rows (defensively excludes pending & cancelled vouchers)
   const enrichedRows = useMemo(() => {
-    return vouchers.map((v) => {
+    return vouchers
+      .filter((v) => {
+        const st = normalizeStatus(v);
+        return st !== 'pending' && st !== 'cancelled' && st !== 'canceled';
+      })
+      .map((v) => {
       const voucherNumber = String(v.voucher_number || '').trim();
       const secretCode = String(v.secret_code || '').trim();
       const code = voucherNumber || secretCode || v.id.slice(0, 8);
