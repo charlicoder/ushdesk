@@ -29,6 +29,7 @@ import { PaymentReferenceModal, type PaymentReferenceData, type PaymentProviderO
 import { MakePaymentModal } from '@/components/bookings/MakePaymentModal';
 import { feedbackApi, type FeedbackLink, feedbackShareText } from '@/lib/feedback';
 import { sendPaymentLinkSms, paymentLinksApi, type PaymentLink } from '@/lib/paymentLinks';
+import { allocateProportionalDiscount } from '@/lib/discount';
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 export interface Booking {
@@ -183,6 +184,33 @@ export function normalise(raw: Record<string, unknown>): Booking {
 
   // Multi-service bookings carry a `services` array (legacy single-service bookings don't).
   const svcList = (Array.isArray(raw.services) ? raw.services : []) as Array<Record<string, unknown>>;
+  const sessList = (Array.isArray(raw.sessions) ? raw.sessions : []) as Array<Record<string, unknown>>;
+  const vdRaw = (raw.voucher_data ?? {}) as Record<string, unknown>;
+  const packageNameNorm = (() => {
+    const direct = String(
+      raw.package_name ??
+      sd.package_name ??
+      vdRaw.package_name ??
+      ''
+    ).trim();
+    if (direct) return direct;
+    for (const sv of svcList) {
+      const svSd = (sv.service_data ?? {}) as Record<string, unknown>;
+      const pn = String(sv.package_name ?? svSd.package_name ?? '').trim();
+      if (pn) return pn;
+    }
+    for (const ss of sessList) {
+      const pnSess = String(ss.package_name ?? '').trim();
+      if (pnSess) return pnSess;
+      const ssSvcs = (Array.isArray(ss.services) ? ss.services : []) as Array<Record<string, unknown>>;
+      for (const sv of ssSvcs) {
+        const svSd = (sv.service_data ?? {}) as Record<string, unknown>;
+        const pn = String(sv.package_name ?? svSd.package_name ?? '').trim();
+        if (pn) return pn;
+      }
+    }
+    return '';
+  })();
   const isMultiSvc = svcList.length > 1;
   const svcEntryName = (e: Record<string, unknown>) => {
     const d = (e.service_data ?? {}) as Record<string, unknown>;
@@ -217,7 +245,7 @@ export function normalise(raw: Record<string, unknown>): Booking {
       customer_phone:    (cd.phone_number ?? null) as string | null,
       customer_email:    (cd.email        ?? null) as string | null,
       branch_name:       String(bd.branch_name ?? bd.name ?? raw.branch_id ?? ''),
-      service_name:      multiNames || String(sd.name ?? sd.service_name ?? ''),
+      service_name:      packageNameNorm || multiNames || String(sd.name ?? sd.service_name ?? ''),
       service_category:  String(sd.category ?? sd.service_category ?? ''),
       service_price:     isMultiSvc && multiPrice > 0 ? String(multiPrice) : String(sd.base_price ?? sd.arrangement_price ?? raw.base_price ?? '0'),
       arrangement_name:  (sad.arrangement_name ?? sad.room_name ?? null) as string | null,
@@ -1365,16 +1393,23 @@ function BookingDetailPopupContent({
   useEffect(() => {
     if (!voucherId) return;
     let cancelled = false;
-    authedFetch(`/booknpay/api/v1/vouchers/${voucherId}/`)
-      .then((r) => r.ok ? r.json() : null)
-      .then((res) => {
-        if (cancelled || !res) return;
-        const v = res?.data ?? res;
+    (async () => {
+      try {
+        let res = await authedFetch(`/booknpay/api/v1/vouchers/${encodeURIComponent(voucherId)}/full/`);
+        if (!res.ok) {
+          res = await authedFetch(`/booknpay/api/v1/vouchers/${encodeURIComponent(voucherId)}/`);
+        }
+        if (!res.ok || cancelled) return;
+        const json = await res.json().catch(() => null);
+        if (cancelled || !json) return;
+        const v = json?.data ?? json;
         if (v && (v.id || v.voucher_number)) {
           setFetchedVoucher(v);
         }
-      })
-      .catch(() => {});
+      } catch {
+        // ignore voucher lookup errors
+      }
+    })();
     return () => { cancelled = true; };
   }, [voucherId]);
 
@@ -1864,36 +1899,45 @@ function BookingDetailPopupContent({
     voucherDataEarly.package_id
   );
   const rawPkgPriceEarly = (() => {
-    // 1. Voucher data explicit package price or total amount
-    const vdPkgPrice = parseFloat(
+    // 1. Explicit package_price from services / sessions / voucher / booking (NEVER sum of individual service catalog prices)
+    const s0Early = rawSessions[0] as Record<string, any> | undefined;
+    const s0ServicesEarly = (Array.isArray(s0Early?.services) ? (s0Early?.services as Array<Record<string, any>>) : []);
+    const s0PkgPriceEarly = parseFloat(String(s0ServicesEarly[0]?.package_price ?? '0')) || 0;
+    const svcEntryPkgPrice = svcEntries
+      .map((sv) => parseFloat(String((sv as any)?.package_price ?? (sv as any)?.service_data?.package_price ?? '0')) || 0)
+      .find((p) => p > 0) ?? 0;
+    const explicitPkgPrice = parseFloat(
       String(
         voucherDataEarly.package_price ??
         (booking.raw as any)?.voucher_data?.package_price ??
         (booking as any)?.voucher_data?.package_price ??
-        voucherDataEarly.total_amount ??
-        (booking.raw as any)?.voucher_data?.total_amount ??
         (detail as any)?.package_price ??
         (booking.raw as any)?.package_price ??
+        s0Early?.package_price ??
         '0'
       )
     ) || 0;
+    if (svcEntryPkgPrice > 0) return svcEntryPkgPrice;
+    if (s0PkgPriceEarly > 0) return s0PkgPriceEarly;
+    if (explicitPkgPrice > 0) return explicitPkgPrice;
 
-    // 2. Services / sessions package price (e.g. from session services_price or package_price)
-    const s0Early = rawSessions[0] as Record<string, any> | undefined;
-    const sessServicesPriceEarly = parseFloat(String(s0Early?.services_price ?? s0Early?.package_price ?? '0')) || 0;
-    const s0ServicesEarly = (Array.isArray(s0Early?.services) ? (s0Early?.services as Array<Record<string, any>>) : []);
-    const s0PkgPriceEarly = parseFloat(String(s0ServicesEarly[0]?.package_price ?? '0')) || 0;
-
-    // 3. Arrangement price (e.g. Friends Room / Couple Room = 48)
+    // 2. Arrangement price (for packaged bookings, arrangement_price stores the authoritative package price)
     const arrPriceEarly = parseFloat(String(pricingObj?.arrangement_price ?? booking.arrangement_price ?? (detail as any)?.arrangement_price ?? (booking.raw as any)?.arrangement_price ?? '0')) || 0;
+    if (arrPriceEarly > 0) return arrPriceEarly;
 
-    // 4. Multi items sum
-    const itemsSum = multiPriceSum > 0 ? multiPriceSum : (stagedPriceSum !== null && stagedPriceSum > 0 ? stagedPriceSum : 0);
+    // 3. Voucher data total amount
+    const vdTotal = parseFloat(
+      String(
+        voucherDataEarly.total_amount ??
+        (booking.raw as any)?.voucher_data?.total_amount ??
+        '0'
+      )
+    ) || 0;
+    if (vdTotal > 0) return vdTotal;
 
-    const candidates = [vdPkgPrice, s0PkgPriceEarly, sessServicesPriceEarly, arrPriceEarly, itemsSum].filter((p) => p > 0);
-    if (candidates.length > 0) {
-      return Math.max(...candidates);
-    }
+    // 4. Session services_price (only if single session, never sum of individual catalog prices)
+    const sessServicesPriceEarly = parseFloat(String(s0Early?.services_price ?? '0')) || 0;
+    if (sessServicesPriceEarly > 0) return sessServicesPriceEarly;
 
     return parseFloat(String(detailSdEarly.base_price ?? (booking.raw?.service_data as any)?.base_price ?? detail?.base_price ?? booking.service_price ?? '0')) || 0;
   })();
@@ -1993,8 +2037,129 @@ function BookingDetailPopupContent({
   const subtotalPrice = servicePrice + addonsPrice + extraPrice;
   // Retain only genuine discount previously applied to the booking; do not synthesize or increase discount for new services
   const discountAmount = rawDiscount > 0 ? rawDiscount : 0;
-  const computedTotal = Math.max(0, subtotalPrice - discountAmount);
+  // Use the authoritative stored total_amount when not editing staged sessions so a discount is NEVER subtracted twice.
+  const storedBookingTotal = parseFloat(
+    String(detail?.total_amount ?? booking.total_amount ?? pricingObj?.total ?? '0')
+  ) || 0;
+  const computedTotal = (stagedSessions === null && storedBookingTotal > 0)
+    ? storedBookingTotal
+    : Math.max(0, subtotalPrice - discountAmount);
   const currency = booking.currency || 'KWD';
+
+  // Single source of truth for item-level discounted prices used consistently across:
+  // Gift Items, Sessions, Pricing & Total Amount, and Payment & Invoice tabs.
+  // Never applies discount twice: uses backend-persisted `discounted_price` when present,
+  // or allocates once only when item prices still sum to pre-discount subtotal (> computedTotal).
+  const discountedBreakdown = (() => {
+    const flatSessionSvcs = rawSessions.flatMap((s) =>
+      Array.isArray((s as any)?.services) ? ((s as any).services as Array<Record<string, any>>) : []
+    );
+    const svcList = serviceItems.map((it, idx) => {
+      const rawEntry = (svcEntries[idx] ?? {}) as Record<string, any>;
+      const rawSd = (rawEntry.service_data ?? {}) as Record<string, any>;
+      const sessSvcEntry = (flatSessionSvcs[idx] ?? {}) as Record<string, any>;
+      // Prefer session-level discounted_price (computed from the complete multi-session pool including all session addons)
+      const storedDisc =
+        sessSvcEntry.discounted_price ??
+        rawEntry.discounted_price ??
+        rawSd.discounted_price;
+      const storedDiscNum = storedDisc != null && storedDisc !== '' ? parseFloat(String(storedDisc)) : NaN;
+      return {
+        ...it,
+        serviceId: String(rawEntry.service_id ?? rawSd.id ?? sessSvcEntry.service_id ?? (it as any).id ?? ''),
+        actualPrice: Number(it.price) || 0,
+        storedDiscountedPrice: Number.isFinite(storedDiscNum) ? storedDiscNum : null,
+      };
+    });
+    const addonList = effAddons.map((a, idx) => {
+      const storedDisc = (a as any).discounted_price;
+      const storedDiscNum = storedDisc != null && storedDisc !== '' ? parseFloat(String(storedDisc)) : NaN;
+      return {
+        addonId: String((a as any).addon_id ?? (a as any).id ?? ''),
+        name: String(a.name ?? a.addon_name ?? `Addon #${idx + 1}`),
+        duration: Number(a.duration_minutes ?? a.duration ?? 0) || 0,
+        actualPrice: parseFloat(String((a as any).original_price ?? a.price ?? a.base_price ?? '0')) || 0,
+        storedDiscountedPrice: Number.isFinite(storedDiscNum) ? storedDiscNum : null,
+      };
+    });
+    const extraActual = Number(extraPrice) || 0;
+
+    // 1. If backend already persisted discounted_price on every positive service & addon, use directly (zero re-discounting)
+    const hasAllStored =
+      discountAmount > 0 &&
+      svcList.every((s) => s.actualPrice <= 0 || s.storedDiscountedPrice !== null) &&
+      addonList.every((a) => a.actualPrice <= 0 || a.storedDiscountedPrice !== null) &&
+      svcList.some((s) => s.storedDiscountedPrice !== null);
+
+    if (hasAllStored) {
+      const services = svcList.map((s) => ({
+        ...s,
+        discountedPrice: s.storedDiscountedPrice ?? s.actualPrice,
+        discountShare: Math.max(0, s.actualPrice - (s.storedDiscountedPrice ?? s.actualPrice)),
+      }));
+      const addonsOut = addonList.map((ad) => ({
+        ...ad,
+        discountedPrice: ad.storedDiscountedPrice ?? ad.actualPrice,
+        discountShare: Math.max(0, ad.actualPrice - (ad.storedDiscountedPrice ?? ad.actualPrice)),
+      }));
+      const svcsAndAddonsNet =
+        services.reduce((s, x) => s + x.discountedPrice, 0) +
+        addonsOut.reduce((s, x) => s + x.discountedPrice, 0);
+      const extraOut = extraActual > 0 ? Math.max(0, Math.round((computedTotal - svcsAndAddonsNet) * 1000) / 1000) : 0;
+      return {
+        services,
+        addons: addonsOut,
+        addonsTotal: addonsOut.reduce((s, a) => s + a.discountedPrice, 0),
+        extraPrice: extraOut,
+        singleServicePrice: services[0]?.discountedPrice ?? computedTotal,
+      };
+    }
+
+    const rawAmounts = [
+      ...svcList.map((s) => s.actualPrice),
+      ...addonList.map((a) => a.actualPrice),
+      ...(extraActual > 0 ? [extraActual] : []),
+    ];
+    const sumRaw = rawAmounts.reduce((s, n) => s + n, 0);
+    // 2. Only allocate once if raw items are strictly greater than computedTotal (pre-discount prices)
+    const effectiveDiscToAllocate = sumRaw > computedTotal + 0.005
+      ? Math.round((sumRaw - computedTotal) * 1000) / 1000
+      : 0;
+    const allocated = effectiveDiscToAllocate > 0
+      ? allocateProportionalDiscount(rawAmounts, effectiveDiscToAllocate)
+      : rawAmounts.map((p) => ({ originalPrice: p, discountAmount: 0, discountedPrice: p }));
+
+    let cursor = 0;
+    const services = svcList.map((s) => {
+      const a = allocated[cursor++];
+      return {
+        ...s,
+        discountedPrice: a ? a.discountedPrice : s.actualPrice,
+        discountShare: a ? a.discountAmount : 0,
+      };
+    });
+    const addonsOut = addonList.map((ad) => {
+      const a = allocated[cursor++];
+      return {
+        ...ad,
+        discountedPrice: a ? a.discountedPrice : ad.actualPrice,
+        discountShare: a ? a.discountAmount : 0,
+      };
+    });
+    const extraOut = extraActual > 0
+      ? (allocated[cursor]?.discountedPrice ?? extraActual)
+      : 0;
+    const addonsTotalOut = addonsOut.reduce((s, a) => s + a.discountedPrice, 0);
+    const singleServiceDiscounted = services[0]?.discountedPrice ?? computedTotal;
+
+    return {
+      services,
+      addons: addonsOut,
+      addonsTotal: addonsTotalOut,
+      extraPrice: extraOut,
+      singleServicePrice: singleServiceDiscounted,
+    };
+  })();
 
   const displaySessions = (() => {
     if (rawSessions.length > 0) {
@@ -2096,12 +2261,12 @@ function BookingDetailPopupContent({
         ) || 0;
 
         // Total session price = service base + addons + extra time
-        // Prefer the stored session_price / total_session_price as the authoritative total,
-        // then fall back to computing it from components.
+        const componentTotal = Math.round((sPrice + sAddonsSum + sExtraSum) * 1000) / 1000;
+        const storedSessTotal = parseFloat(String(s.total_session_price ?? s.session_price ?? '0')) || 0;
         const sTotalPrice =
-          parseFloat(String(s.total_session_price ?? s.session_price ?? '0')) ||
-          (sPrice + sAddonsSum + sExtraSum) ||
-          sPrice;
+          componentTotal > 0 && (sExtraSum > 0 || sAddonsSum > 0) && storedSessTotal < componentTotal - 0.005
+            ? componentTotal
+            : (storedSessTotal || componentTotal || sPrice);
 
         const resolvedSessionId = String(s.session_id ?? s.id ?? `session_${idx}`);
         return {
@@ -2337,6 +2502,19 @@ function BookingDetailPopupContent({
 
     return computedTotal;
   })();
+  // For packaged service bookings: add-ons are part of the package (never added on top of packaged price).
+  // Show only packaged price, included services & add-ons, discount, and discounted total.
+  const packageGrossPrice = (() => {
+    if (effectivePackagePrice > 0) return effectivePackagePrice;
+    if (discountAmount > 0 && computedTotal > 0) {
+      return Math.round((computedTotal + discountAmount) * 1000) / 1000;
+    }
+    return computedTotal;
+  })();
+  const packageFinalTotal =
+    packageGrossPrice > 0
+      ? Math.max(0, Math.round((packageGrossPrice - discountAmount) * 1000) / 1000)
+      : computedTotal;
 
   const resolvedPackageServiceId = String(
     packageInfo.packageId ||
@@ -2446,6 +2624,20 @@ function BookingDetailPopupContent({
     }));
   }, [fetchedPackageDetail, fetchedVoucher, detail, booking.raw]);
 
+  // Unified package add-ons list: prefer booking/session add-ons, falling back to package definition's included_addons
+  const packageAddonsList = useMemo(() => {
+    if (effAddons.length > 0) {
+      return effAddons.map((a, idx) => ({
+        name: String(a.name ?? a.addon_name ?? `Addon #${idx + 1}`),
+        duration: Number(a.duration_minutes ?? a.duration ?? 0) || 0,
+      }));
+    }
+    return packageIncludedAddons.map((a, idx) => ({
+      name: String(a.name ?? `Addon #${idx + 1}`),
+      duration: Number(a.duration_minutes ?? 0) || 0,
+    }));
+  }, [effAddons, packageIncludedAddons]);
+
   const resolvedPackageTotalDuration = useMemo(() => {
     const svcsDur = packageIncludedServices.reduce((acc, s) => acc + (s.duration_minutes || 0), 0);
     const addonsDur = packageIncludedAddons.reduce((acc, a) => acc + (a.duration_minutes || 0), 0);
@@ -2469,33 +2661,47 @@ function BookingDetailPopupContent({
   }, [booking.branch_name, fetchedVoucher, detail, booking.raw]);
 
   const physicalItems = useMemo(() => {
-    const rawOrdered =
+    const rawCandidate =
       fetchedVoucher?.ordered_items ||
       (detail?.voucher_data as any)?.ordered_items ||
       (booking.raw as any)?.voucher_data?.ordered_items ||
+      (detail as any)?.ordered_items ||
       (booking.raw as any)?.ordered_items ||
-      [];
-    if (Array.isArray(rawOrdered) && rawOrdered.length > 0) {
+      null;
+    const rawOrdered: any[] = Array.isArray(rawCandidate)
+      ? rawCandidate.filter((x) => Boolean(x && typeof x === 'object'))
+      : rawCandidate && typeof rawCandidate === 'object' && Array.isArray((rawCandidate as any).items)
+      ? (rawCandidate as any).items.filter((x: unknown) => Boolean(x && typeof x === 'object'))
+      : rawCandidate &&
+        typeof rawCandidate === 'object' &&
+        ((rawCandidate as any).name || (rawCandidate as any).name_en || (rawCandidate as any).product_id)
+      ? [rawCandidate]
+      : [];
+    if (rawOrdered.length > 0) {
       return rawOrdered.map((item: any) => ({
         id: item.id || item.product_id,
-        name: item.name || item.name_en || 'Product',
+        name: item.name_en || item.name || 'Product',
         price: parseFloat(String(item.price ?? 0)) || 0,
         quantity: Number(item.quantity ?? 1) || 1,
         total_price: parseFloat(String(item.total_price ?? item.price ?? 0)) || 0,
-        image: item.image || null,
+        image: item.image || item.image1 || null,
         currency: item.currency || currency,
       }));
     }
-    const pd = fetchedVoucher?.product_data || (detail?.voucher_data as any)?.product_data || (booking.raw as any)?.voucher_data?.product_data;
-    if (pd && typeof pd === 'object' && (pd.name || pd.price)) {
+    const pd =
+      fetchedVoucher?.product_data ||
+      (detail?.voucher_data as any)?.product_data ||
+      (booking.raw as any)?.voucher_data?.product_data ||
+      (detail as any)?.product_data;
+    if (pd && typeof pd === 'object' && (pd.name || pd.name_en || pd.price || pd.id)) {
       return [
         {
           id: pd.id,
-          name: pd.name || 'Physical Gift Product',
+          name: pd.name_en || pd.name || 'Physical Gift Product',
           price: parseFloat(String(pd.price ?? 0)) || 0,
           quantity: Number(pd.quantity ?? 1) || 1,
           total_price: parseFloat(String(pd.total_price ?? pd.price ?? 0)) || 0,
-          image: pd.image || null,
+          image: pd.image || pd.image1 || null,
           currency: pd.currency || currency,
         },
       ];
@@ -2504,18 +2710,31 @@ function BookingDetailPopupContent({
   }, [fetchedVoucher, detail, booking.raw, currency]);
 
   const multiGiftServices = useMemo(() => {
-    // 1. From fetchedVoucher.services
+    const matchDiscounted = (id: string, name: string, idx: number, fallback: number): number => {
+      const byId = id
+        ? discountedBreakdown.services.find((s) => s.serviceId && s.serviceId.toLowerCase() === id.toLowerCase())
+        : undefined;
+      if (byId) return byId.discountedPrice;
+      const byName = name
+        ? discountedBreakdown.services.find((s) => s.name.trim().toLowerCase() === name.trim().toLowerCase())
+        : undefined;
+      if (byName) return byName.discountedPrice;
+      if (discountedBreakdown.services[idx]) return discountedBreakdown.services[idx].discountedPrice;
+      return fallback;
+    };
+
+    // 1. From fetchedVoucher.services (prefer stored discounted_price or unified discountedBreakdown)
     if (fetchedVoucher && Array.isArray(fetchedVoucher.services) && fetchedVoucher.services.length > 0) {
       return fetchedVoucher.services.map((sv: any, i: number) => {
         const sd = (sv.service_data ?? {}) as Record<string, any>;
-        const p = parseFloat(String(sv.price ?? sv.base_price ?? sd.price ?? sd.base_price ?? 0)) || 0;
+        const id = String(sv.service_id ?? sd.id ?? `sv-${i}`);
+        const name = String(sd.name ?? sv.service_name ?? sv.name ?? `Spa Service ${i + 1}`);
+        const rawP = parseFloat(String(sv.discounted_price ?? sd.discounted_price ?? sv.price ?? sv.base_price ?? sd.price ?? sd.base_price ?? 0)) || 0;
         const dur = Number(sd.duration_minutes ?? sd.duration ?? sv.duration_minutes ?? sv.duration ?? 0) || 0;
-        return {
-          id: String(sv.service_id ?? sd.id ?? `sv-${i}`),
-          name: String(sd.name ?? sv.service_name ?? sv.name ?? `Spa Service ${i + 1}`),
-          price: p,
-          duration: dur,
-        };
+        const p = (sv.discounted_price != null || sd.discounted_price != null)
+          ? rawP
+          : matchDiscounted(id, name, i, rawP);
+        return { id, name, price: p, duration: dur };
       });
     }
 
@@ -2523,30 +2742,28 @@ function BookingDetailPopupContent({
     const vd = ((fetchedVoucher?.voucher_data ?? detail?.voucher_data ?? (booking.raw as any)?.voucher_data) ?? {}) as Record<string, any>;
     if (Array.isArray(vd.all_gifted_services) && vd.all_gifted_services.length > 0) {
       return vd.all_gifted_services.map((sv: any, i: number) => {
-        const matchingSvcItem = serviceItems.find(it => it.name.trim().toLowerCase() === String(sv.name || '').trim().toLowerCase());
-        const p = parseFloat(String(sv.price ?? sv.base_price ?? matchingSvcItem?.price ?? 0)) || 0;
+        const id = String(sv.id ?? `sv-${i}`);
+        const name = String(sv.name ?? `Spa Service ${i + 1}`);
+        const matchingSvcItem = serviceItems.find(it => it.name.trim().toLowerCase() === name.trim().toLowerCase());
+        const rawP = parseFloat(String(sv.discounted_price ?? sv.price ?? sv.base_price ?? matchingSvcItem?.price ?? 0)) || 0;
         const dur = Number(sv.duration ?? sv.duration_minutes ?? matchingSvcItem?.duration ?? 0) || 0;
-        return {
-          id: String(sv.id ?? `sv-${i}`),
-          name: String(sv.name ?? `Spa Service ${i + 1}`),
-          price: p,
-          duration: dur,
-        };
+        const p = sv.discounted_price != null ? rawP : matchDiscounted(id, name, i, rawP);
+        return { id, name, price: p, duration: dur };
       });
     }
 
-    // 3. From multiItems
-    if (multiItems.length > 1) {
-      return multiItems.map((it, i) => ({
-        id: String((it as any).id ?? `sv-${i}`),
+    // 3. From discountedBreakdown.services (multi-service bookings)
+    if (discountedBreakdown.services.length > 1) {
+      return discountedBreakdown.services.map((it, i) => ({
+        id: it.serviceId || `sv-${i}`,
         name: it.name,
-        price: it.price,
+        price: it.discountedPrice,
         duration: it.duration,
       }));
     }
 
     return [];
-  }, [fetchedVoucher, detail, booking.raw, serviceItems, multiItems]);
+  }, [fetchedVoucher, detail, booking.raw, serviceItems, discountedBreakdown]);
 
   const isPackageVoucherOrBooking = useMemo(() => {
     return Boolean(
@@ -4298,6 +4515,10 @@ function BookingDetailPopupContent({
                                 />
                               )}
                               <div className="flex-1 min-w-0">
+                                <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400 mb-0.5">
+                                  <Package className="h-3 w-3" />
+                                  <span>Physical Product</span>
+                                </div>
                                 <p className="font-bold text-xs text-foreground truncate">{item.name}</p>
                                 <p className="text-[11px] text-muted-foreground">Qty: {item.quantity ?? 1} · {Number(item.price).toFixed(3)} {currency}</p>
                               </div>
@@ -4609,11 +4830,111 @@ function BookingDetailPopupContent({
 
                         {/* Right: Price + Edit Action + Trash Action Button */}
                         <div className="flex shrink-0 items-center gap-2 sm:gap-2.5">
-                          {!isPackageBooking && (
-                            <span className="font-mono text-sm sm:text-base font-extrabold text-[#b85d63]">
-                              {(sess.totalPrice ?? sess.price).toFixed(3)} {currency}
-                            </span>
-                          )}
+                          {!isPackageBooking && (() => {
+                            const rawSess = (sess.raw ?? {}) as Record<string, any>;
+                            const storedSessDisc = rawSess.discounted_total_price != null && rawSess.discounted_total_price !== ''
+                              ? parseFloat(String(rawSess.discounted_total_price))
+                              : NaN;
+                            let shownSessPrice = sess.totalPrice ?? sess.price;
+                            if (discountAmount > 0 && Number.isFinite(storedSessDisc)) {
+                              shownSessPrice = storedSessDisc;
+                            } else if (displaySessions.length === 1) {
+                              shownSessPrice = computedTotal;
+                            } else {
+                              // Sum services + add-ons + extra time for this session using discounted prices when discounted
+                              const sessSvcs = Array.isArray(rawSess.services) ? rawSess.services : [];
+                              const sessAddons = getSessionAddons(rawSess);
+                              let sumFromBreakdown = 0;
+                              let matchedAny = false;
+
+                              for (const sv of sessSvcs) {
+                                const storedSvDisc = discountAmount > 0 && sv?.discounted_price != null && sv?.discounted_price !== ''
+                                  ? parseFloat(String(sv.discounted_price))
+                                  : NaN;
+                                if (Number.isFinite(storedSvDisc)) {
+                                  sumFromBreakdown += storedSvDisc;
+                                  matchedAny = true;
+                                  continue;
+                                }
+                                const sid = String(sv?.service_id ?? sv?.id ?? '').toLowerCase();
+                                const sname = String(sv?.service_data?.name ?? sv?.name ?? sv?.service_name ?? '').trim().toLowerCase();
+                                const found = discountedBreakdown.services.find(
+                                  (ds) => (sid && ds.serviceId.toLowerCase() === sid) || (sname && ds.name.trim().toLowerCase() === sname)
+                                );
+                                if (found) {
+                                  sumFromBreakdown += found.discountedPrice;
+                                  matchedAny = true;
+                                } else {
+                                  const rawP = parseFloat(String(sv?.base_price ?? sv?.price ?? 0)) || 0;
+                                  if (rawP > 0) {
+                                    sumFromBreakdown += rawP;
+                                    matchedAny = true;
+                                  }
+                                }
+                              }
+
+                              for (const ad of sessAddons) {
+                                const storedAdDisc = discountAmount > 0 && (ad as any)?.discounted_price != null && (ad as any)?.discounted_price !== ''
+                                  ? parseFloat(String((ad as any).discounted_price))
+                                  : NaN;
+                                if (Number.isFinite(storedAdDisc)) {
+                                  sumFromBreakdown += storedAdDisc;
+                                  matchedAny = true;
+                                  continue;
+                                }
+                                const aid = String((ad as any)?.addon_id ?? (ad as any)?.id ?? '').toLowerCase();
+                                const aname = String(ad?.name ?? ad?.addon_name ?? '').trim().toLowerCase();
+                                const foundA = discountedBreakdown.addons.find(
+                                  (da) => (aid && da.addonId.toLowerCase() === aid) || (aname && da.name.trim().toLowerCase() === aname)
+                                );
+                                if (foundA) {
+                                  sumFromBreakdown += foundA.discountedPrice;
+                                  matchedAny = true;
+                                } else {
+                                  const rawAp = parseFloat(String(ad?.price ?? ad?.base_price ?? 0)) || 0;
+                                  if (rawAp > 0) {
+                                    sumFromBreakdown += rawAp;
+                                    matchedAny = true;
+                                  }
+                                }
+                              }
+
+                              // Include this session's extra time price (discounted if discount is applied)
+                              const storedExtraDisc = discountAmount > 0 && rawSess.discounted_extra_price != null && rawSess.discounted_extra_price !== ''
+                                ? parseFloat(String(rawSess.discounted_extra_price))
+                                : NaN;
+                              const sessRawExtra = parseFloat(String(rawSess.price_for_extra_minutes ?? rawSess.extra_price ?? 0)) || 0;
+                              let sessExtraPrice = 0;
+                              if (Number.isFinite(storedExtraDisc)) {
+                                sessExtraPrice = storedExtraDisc;
+                              } else if (sessRawExtra > 0) {
+                                const allSessionsRawExtra = displaySessions.reduce(
+                                  (acc, s) => acc + (parseFloat(String((s.raw as any)?.price_for_extra_minutes ?? (s.raw as any)?.extra_price ?? 0)) || 0),
+                                  0
+                                );
+                                if (discountAmount > 0 && allSessionsRawExtra > 0) {
+                                  sessExtraPrice = Math.round((discountedBreakdown.extraPrice * (sessRawExtra / allSessionsRawExtra)) * 1000) / 1000;
+                                } else {
+                                  sessExtraPrice = sessRawExtra;
+                                }
+                              }
+                              if (sessExtraPrice > 0) {
+                                sumFromBreakdown += sessExtraPrice;
+                                matchedAny = true;
+                              }
+
+                              if (matchedAny) {
+                                shownSessPrice = Math.round(sumFromBreakdown * 1000) / 1000;
+                              } else if (discountedBreakdown.services[sessIdx]) {
+                                shownSessPrice = Math.round((discountedBreakdown.services[sessIdx].discountedPrice + sessExtraPrice) * 1000) / 1000;
+                              }
+                            }
+                            return (
+                              <span className="font-mono text-sm sm:text-base font-extrabold text-[#b85d63]">
+                                {shownSessPrice.toFixed(3)} {currency}
+                              </span>
+                            );
+                          })()}
 
                           {/* Edit session icon: appears only for unpaid bookings */}
                           {(isUnpaidBooking || isPaidEditableBooking) && (
@@ -4676,22 +4997,10 @@ function BookingDetailPopupContent({
                     )}
                   </div>
 
-                  {/* Summary for add-ons, extra minutes, discount, and total */}
+                  {/* Summary for add-ons, extra minutes, and total (no discount row in Booking Details tab) */}
                   {(addons.length > 0 || extraMinutes > 0 || discountAmount > 0) && (
                     <div className="rounded-2xl border border-border/60 bg-card overflow-hidden shadow-xs divide-y divide-border/40">
-                      {discountAmount > 0 && (
-                        <div className="flex items-center justify-between gap-2 bg-rose-50/50 dark:bg-rose-950/20 px-4 py-2.5">
-                          <div className="flex min-w-0 items-center gap-2.5">
-                            <span className="grid h-6 w-6 shrink-0 place-items-center rounded-lg bg-rose-500/15 text-rose-600 dark:text-rose-400"><Tag className="h-3.5 w-3.5" /></span>
-                            <p className="text-xs font-bold text-foreground">Discount Applied</p>
-                          </div>
-                          <div className="grid shrink-0 grid-cols-[64px_96px] items-center gap-2 text-right text-xs">
-                            <span className="text-muted-foreground">—</span>
-                            <span className="font-mono font-bold text-rose-700 dark:text-rose-300">-{discountAmount.toFixed(3)} {currency}</span>
-                          </div>
-                        </div>
-                      )}
-                      <div className="flex items-center justify-between gap-2 border-t border-border/60 bg-primary/5 px-4 py-3">
+                      <div className="flex items-center justify-between gap-2 bg-primary/5 px-4 py-3">
                         <p className="text-xs font-extrabold uppercase tracking-wider text-foreground">Total</p>
                         <div className="grid shrink-0 grid-cols-[64px_96px] items-center gap-2 text-right">
                           <span className="text-xs font-bold text-primary">{totalDuration} min</span>
@@ -4763,7 +5072,7 @@ function BookingDetailPopupContent({
                       <div className="space-y-2">
                         <div className="flex justify-between text-muted-foreground">
                           <span className="truncate pr-2 font-semibold text-foreground">{packageName ? `Package Price (${packageName}):` : 'Package Price:'}</span>
-                          <span className="font-mono font-bold text-foreground">{effectivePackagePrice.toFixed(3)} {currency}</span>
+                          <span className="font-mono font-bold text-foreground">{packageGrossPrice.toFixed(3)} {currency}</span>
                         </div>
                         {packageServicesList.length > 0 && (
                           <div className="pl-3 py-1.5 space-y-1 border-l-2 border-primary/40 bg-muted/20 rounded-r-lg">
@@ -4778,70 +5087,65 @@ function BookingDetailPopupContent({
                             ))}
                           </div>
                         )}
-                        {effAddons.length > 0 && (
+                        {packageAddonsList.length > 0 && (
                           <div className="pl-3 py-1.5 space-y-1 border-l-2 border-primary/40 bg-muted/20 rounded-r-lg">
                             <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
                               Included Add-ons:
                             </p>
-                            {effAddons.map((a, i) => (
+                            {packageAddonsList.map((a, i) => (
                               <div key={i} className="flex justify-between items-center text-[11px] text-muted-foreground">
-                                <span className="truncate pr-2 font-medium text-foreground">+ {String(a.name ?? a.addon_name ?? `Addon #${i + 1}`)}{a.duration_minutes ? ` (${a.duration_minutes}m)` : ''}</span>
+                                <span className="truncate pr-2 font-medium text-foreground">+ {a.name}{a.duration > 0 ? ` (${a.duration}m)` : ''}</span>
                                 <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 px-1.5 py-0.5 rounded">Included</span>
                               </div>
                             ))}
                           </div>
                         )}
+                        {effExtraMinutes > 0 && (
+                          <div className="flex justify-between items-center text-[11px] text-muted-foreground pl-3">
+                            <span>+ Extra Time (+{effExtraMinutes} min)</span>
+                            <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 px-1.5 py-0.5 rounded">Included</span>
+                          </div>
+                        )}
+                        {discountAmount > 0 && (
+                          <div className="flex justify-between text-emerald-700 dark:text-emerald-400 font-semibold pt-1">
+                            <span>Discount:</span>
+                            <span className="font-mono">-{discountAmount.toFixed(3)} {currency}</span>
+                          </div>
+                        )}
                       </div>
-                    ) : serviceItems.length > 1 ? serviceItems.map((it, i) => (
+                    ) : discountedBreakdown.services.length > 1 ? discountedBreakdown.services.map((it, i) => (
                       <div key={i} className="flex justify-between text-muted-foreground">
                         <span className="truncate pr-2">#{i + 1} {it.name}{it.duration > 0 ? ` (${it.duration}m)` : ''}:</span>
-                        <span className="font-mono font-semibold text-foreground">{it.price.toFixed(3)} {currency}</span>
+                        <span className="font-mono font-semibold text-foreground">{it.discountedPrice.toFixed(3)} {currency}</span>
                       </div>
                     )) : (
                       <div className="flex justify-between text-muted-foreground">
                         <span>Base Service:</span>
-                        <span className="font-mono font-semibold text-foreground">{servicePrice.toFixed(3)} {currency}</span>
+                        <span className="font-mono font-semibold text-foreground">{discountedBreakdown.singleServicePrice.toFixed(3)} {currency}</span>
                       </div>
                     )}
-                    {!isPackageBooking && (effAddons.length > 0 || addonsPrice > 0) && (
+                    {!isPackageBooking && discountedBreakdown.addons.length > 0 && discountedBreakdown.addons.map((a, i) => (
+                      <div key={`bd-addon-${i}`} className="flex justify-between text-muted-foreground">
+                        <span className="truncate pr-2">+ Add-on: {a.name}{a.duration > 0 ? ` (${a.duration}m)` : ''}:</span>
+                        <span className="font-mono font-semibold text-foreground">{a.discountedPrice.toFixed(3)} {currency}</span>
+                      </div>
+                    ))}
+                    {!isPackageBooking && discountedBreakdown.addons.length === 0 && addonsPrice > 0 && (
                       <div className="flex justify-between text-muted-foreground">
-                        <span>Addons ({effAddons.length}):</span>
-                        <span className="font-mono font-semibold text-foreground">+{addonsPrice.toFixed(3)} {currency}</span>
+                        <span>Addons:</span>
+                        <span className="font-mono font-semibold text-foreground">{addonsPrice.toFixed(3)} {currency}</span>
                       </div>
                     )}
-                    {effExtraMinutes > 0 && (
+                    {!isPackageBooking && effExtraMinutes > 0 && (
                       <div className="flex justify-between text-muted-foreground">
                         <span>Extra Time (+{effExtraMinutes} min):</span>
-                        <span className="font-mono font-semibold text-foreground">+{extraPrice.toFixed(3)} {currency}</span>
+                        <span className="font-mono font-semibold text-foreground">{discountedBreakdown.extraPrice.toFixed(3)} {currency}</span>
                       </div>
                     )}
-                    {discountAmount > 0 && (
-                      <>
-                        <div className="border-t border-border/40 pt-1.5 flex justify-between text-muted-foreground">
-                          <span>Subtotal:</span>
-                          <span className="font-mono font-semibold text-foreground">
-                            {(computedTotal + discountAmount).toFixed(3)} {currency}
-                          </span>
-                        </div>
-                        <div className="flex justify-between text-rose-600 dark:text-rose-400">
-                          <span className="flex items-center gap-1.5 flex-wrap">
-                            <span>Discount:</span>
-                            {((detail as any)?.discount_requested_by || booking.discount_requested_by || (pricingObj as any)?.discount_requested_by) && (
-                              <span className="text-[10px] font-semibold bg-rose-500/10 text-rose-700 dark:text-rose-300 px-1.5 py-0.5 rounded">
-                                By: {String((detail as any)?.discount_requested_by || booking.discount_requested_by || (pricingObj as any)?.discount_requested_by)}
-                              </span>
-                            )}
-                          </span>
-                          <span className="font-mono font-semibold">-{discountAmount.toFixed(3)} {currency}</span>
-                        </div>
-                      </>
-                    )}
                     <div className="border-t border-border/50 pt-2 flex justify-between items-baseline">
-                      <span className="font-bold text-foreground">
-                        {discountAmount > 0 ? 'Final Total:' : 'Total Amount:'}
-                      </span>
+                      <span className="font-bold text-foreground">Total Amount:</span>
                       <span className="text-base font-extrabold text-primary font-mono">
-                        {(isPackageBooking ? effectivePackagePrice : computedTotal).toFixed(3)} <span className="text-xs font-normal text-muted-foreground">{currency}</span>
+                        {(isPackageBooking ? packageFinalTotal : computedTotal).toFixed(3)} <span className="text-xs font-normal text-muted-foreground">{currency}</span>
                       </span>
                     </div>
                     {discountAmount > 0 && (
@@ -4970,6 +5274,106 @@ function BookingDetailPopupContent({
                       <div>
                         <p className="text-[10px] text-muted-foreground uppercase font-semibold">Sub. Invoice #</p>
                         <p className="font-bold font-mono text-foreground mt-0.5 truncate">{subInvoiceNumber || '—'}</p>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* 0. Services, Add-ons & Extra Minutes Price Breakdown (Discounted Prices & Total) */}
+                {!isCourseRedemption && !isLoyaltyOrRewarded && (
+                  <div className="rounded-2xl border border-border/60 bg-card p-4 sm:p-5 shadow-xs space-y-2.5">
+                    <div className="flex items-center justify-between pb-2 border-b border-border/40">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
+                        <Receipt className="h-3.5 w-3.5 text-primary" />
+                        <span>Services, Add-ons &amp; Extra Time Breakdown</span>
+                      </p>
+                      {discountAmount > 0 && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/10 border border-amber-500/25 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                          Discounted · Non-refundable
+                        </span>
+                      )}
+                    </div>
+                    <div className="space-y-1.5 text-xs">
+                      {isPackageBooking ? (
+                        <>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-foreground truncate">
+                              {packageName ? `Package Price (${packageName})` : (booking.service_name || 'Package Price')}
+                            </span>
+                            <span className="font-mono font-semibold text-foreground shrink-0">
+                              {packageGrossPrice.toFixed(3)} {currency}
+                            </span>
+                          </div>
+                          {packageServicesList.length > 0 && (
+                            <div className="pl-3 space-y-0.5 text-[11px] text-muted-foreground">
+                              {packageServicesList.map((it, i) => (
+                                <div key={`pi-pkg-svc-${i}`} className="flex items-center justify-between gap-2">
+                                  <span className="truncate">
+                                    #{i + 1} {it.name}{it.duration > 0 ? ` (${it.duration}m)` : ''}
+                                  </span>
+                                  <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 shrink-0">Included</span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          {packageAddonsList.map((a, i) => (
+                            <div key={`pi-pkg-addon-${i}`} className="pl-3 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                              <span className="truncate">
+                                + Add-on: {a.name}{a.duration > 0 ? ` (${a.duration}m)` : ''}
+                              </span>
+                              <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 shrink-0">Included</span>
+                            </div>
+                          ))}
+                          {effExtraMinutes > 0 && (
+                            <div className="pl-3 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                              <span>+ Extra Time ({effExtraMinutes} min)</span>
+                              <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 shrink-0">Included</span>
+                            </div>
+                          )}
+                          {discountAmount > 0 && (
+                            <div className="flex items-center justify-between gap-2 text-emerald-700 dark:text-emerald-400 font-semibold pt-1">
+                              <span>Discount</span>
+                              <span className="font-mono shrink-0">-{discountAmount.toFixed(3)} {currency}</span>
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          {discountedBreakdown.services.map((it, i) => (
+                            <div key={`pi-svc-${i}`} className="flex items-center justify-between gap-2">
+                              <span className="text-foreground font-medium truncate">
+                                #{i + 1} {it.name}{it.duration > 0 ? ` (${it.duration}m)` : ''}
+                              </span>
+                              <span className="font-mono font-semibold text-foreground shrink-0">
+                                {it.discountedPrice.toFixed(3)} {currency}
+                              </span>
+                            </div>
+                          ))}
+                          {discountedBreakdown.addons.map((a, i) => (
+                            <div key={`pi-addon-${i}`} className="flex items-center justify-between gap-2 text-muted-foreground">
+                              <span className="truncate">
+                                + Add-on: {a.name}{a.duration > 0 ? ` (${a.duration}m)` : ''}
+                              </span>
+                              <span className="font-mono font-semibold text-foreground shrink-0">
+                                {a.discountedPrice.toFixed(3)} {currency}
+                              </span>
+                            </div>
+                          ))}
+                          {effExtraMinutes > 0 && (
+                            <div className="flex items-center justify-between gap-2 text-muted-foreground">
+                              <span>+ Extra Time ({effExtraMinutes} min)</span>
+                              <span className="font-mono font-semibold text-foreground shrink-0">
+                                {discountedBreakdown.extraPrice.toFixed(3)} {currency}
+                              </span>
+                            </div>
+                          )}
+                        </>
+                      )}
+                      <div className="border-t border-border/50 pt-2 mt-1 flex items-center justify-between">
+                        <span className="font-bold text-foreground">Total</span>
+                        <span className="font-mono text-sm font-extrabold text-primary">
+                          {(isPackageBooking ? packageFinalTotal : computedTotal).toFixed(3)} {currency}
+                        </span>
                       </div>
                     </div>
                   </div>
@@ -5105,7 +5509,7 @@ function BookingDetailPopupContent({
                     <div>
                       <p className="text-[10px] text-muted-foreground uppercase font-semibold">Total Amount</p>
                       <p className="font-extrabold text-violet-600 dark:text-violet-400 mt-0.5">
-                        {(isPackageBooking ? effectivePackagePrice : computedTotal).toFixed(3)} {currency}
+                        {(isPackageBooking ? packageFinalTotal : computedTotal).toFixed(3)} {currency}
                       </p>
                     </div>
                     <div>
@@ -5151,15 +5555,15 @@ function BookingDetailPopupContent({
                             ))}
                           </div>
                         )}
-                        {effAddons.length > 0 && (
+                        {packageAddonsList.length > 0 && (
                           <div className="pl-3 py-1.5 space-y-1 border-l-2 border-primary/40 bg-muted/20 rounded-r-lg">
                             <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
                               Included Add-ons:
                             </p>
-                            {effAddons.map((a, i) => (
+                            {packageAddonsList.map((a, i) => (
                               <div key={i} className="flex items-center justify-between text-[11px] text-muted-foreground">
                                 <span className="truncate pr-2 font-medium text-foreground">
-                                  + {String(a.name ?? a.addon_name ?? `Addon #${i + 1}`)}{a.duration_minutes ? ` (${a.duration_minutes}m)` : ''}
+                                  + {a.name}{a.duration > 0 ? ` (${a.duration}m)` : ''}
                                 </span>
                                 <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 px-1.5 py-0.5 rounded">
                                   Included
@@ -5183,12 +5587,50 @@ function BookingDetailPopupContent({
                         <span>+{parseFloat(String(a.price ?? a.base_price ?? '0')).toFixed(3)} {currency}</span>
                       </div>
                     ))}
-                    {(extraPrice > 0 || effExtraMinutes > 0) && (
+                    {!isPackageBooking && (extraPrice > 0 || effExtraMinutes > 0) && (
                       <div className="flex items-center justify-between text-xs text-muted-foreground">
                         <span>+ Extra Minutes (+{effExtraMinutes}m)</span>
                         <span>+{extraPrice.toFixed(3)} {currency}</span>
                       </div>
                     )}
+                    {!isCourseRedemption && (() => {
+                      const invFinalTotal = isPackageBooking ? packageFinalTotal : computedTotal;
+                      const invSubtotal = isPackageBooking
+                        ? packageGrossPrice
+                        : Math.round((invFinalTotal + discountAmount) * 1000) / 1000;
+                      const invDiscReqBy = String(
+                        (detail as any)?.discount_requested_by ||
+                        booking.discount_requested_by ||
+                        (pricingObj as any)?.discount_requested_by ||
+                        ''
+                      ).trim();
+                      return (
+                        <div className="mt-2 pt-2.5 border-t border-border/50 space-y-1.5 text-xs">
+                          <div className="flex items-center justify-between text-muted-foreground">
+                            <span className="font-medium">Sub total</span>
+                            <span className="font-mono font-semibold text-foreground">
+                              {invSubtotal.toFixed(3)} {currency}
+                            </span>
+                          </div>
+                          {discountAmount > 0 && (
+                            <div className="flex items-center justify-between text-emerald-700 dark:text-emerald-400 font-semibold">
+                              <span>
+                                Discount{invDiscReqBy ? ` (${invDiscReqBy})` : ''}
+                              </span>
+                              <span className="font-mono">
+                                -{discountAmount.toFixed(3)} {currency}
+                              </span>
+                            </div>
+                          )}
+                          <div className="flex items-center justify-between pt-1.5 border-t border-border/40 text-sm font-extrabold">
+                            <span className="text-foreground">Total</span>
+                            <span className="font-mono text-violet-600 dark:text-violet-400">
+                              {invFinalTotal.toFixed(3)} {currency}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })()}
                     {isCourseRedemption && (
                       <div className="flex items-center justify-between text-xs text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-2 rounded-xl border border-emerald-500/20 font-medium">
                         <div className="flex items-center gap-2">
@@ -5234,10 +5676,18 @@ function BookingDetailPopupContent({
                       <p className="font-bold text-primary mt-0.5 font-mono">
                         {isCourseRedemption
                           ? `0.000 ${currency} (Covered)`
-                          : isGiftVoucherBooking && isPackageBooking
-                          ? `${effectivePackagePrice.toFixed(3)} ${currency}`
                           : isGiftVoucherBooking
-                          ? `${(parseFloat(String(booking.total_price ?? detail?.total_price ?? computedTotal)) || computedTotal).toFixed(3)} ${currency}`
+                          ? `${(() => {
+                              const fromFetched = parseFloat(String(fetchedVoucher?.total_amount ?? ''));
+                              if (Number.isFinite(fromFetched) && fromFetched > 0) return fromFetched;
+                              const vd = (detail?.voucher_data ?? (booking.raw as any)?.voucher_data ?? {}) as Record<string, unknown>;
+                              const fromVdTotal = parseFloat(String(vd.voucher_total_amount ?? vd.total_amount ?? ''));
+                              if (Number.isFinite(fromVdTotal) && fromVdTotal > 0) return fromVdTotal;
+                              const fromVdPkg = parseFloat(String(vd.package_price ?? ''));
+                              if (Number.isFinite(fromVdPkg) && fromVdPkg > 0) return fromVdPkg;
+                              if (isPackageBooking && effectivePackagePrice > 0) return effectivePackagePrice;
+                              return parseFloat(String(booking.total_price ?? detail?.total_price ?? computedTotal)) || computedTotal;
+                            })().toFixed(3)} ${currency}`
                           : `${computedTotal.toFixed(3)} ${currency}`}
                       </p>
                     </div>
@@ -6009,11 +6459,29 @@ function BookingDetailPopupContent({
               return String(sd.name_ar ?? (booking.raw as any)?.name_ar ?? (detail as any)?.name_ar ?? '').trim() || null;
             })(),
             serviceCategory: booking.service_category,
-            servicePrice: servicePrice,
-            services: receiptServices,
+            servicePrice: (() => {
+              const raw0 = (svcEntries[0] ?? {}) as Record<string, any>;
+              const orig0 = raw0.original_base_price ?? raw0.original_price ?? raw0.service_data?.original_price;
+              const orig0Num = orig0 != null && orig0 !== '' ? parseFloat(String(orig0)) : NaN;
+              if (Number.isFinite(orig0Num) && orig0Num > 0) return orig0Num;
+              return discountedBreakdown.services[0]?.actualPrice || servicePrice;
+            })(),
+            services: receiptServices.map((rs, idx) => {
+              const rawEntry = (svcEntries[idx] ?? {}) as Record<string, any>;
+              const origVal = rawEntry.original_base_price ?? rawEntry.original_price ?? rawEntry.service_data?.original_price;
+              const origNum = origVal != null && origVal !== '' ? parseFloat(String(origVal)) : NaN;
+              if (Number.isFinite(origNum) && origNum > 0) {
+                return { ...rs, price: origNum };
+              }
+              const byName = discountedBreakdown.services.find(
+                (ds) => ds.name.trim().toLowerCase() === String(rs.name || '').trim().toLowerCase()
+              );
+              const matched = byName || discountedBreakdown.services[idx];
+              return matched ? { ...rs, price: matched.actualPrice } : rs;
+            }),
             isPackageBooking: isPackageBooking,
             packageName: packageName,
-            packagePrice: effectivePackagePrice,
+            packagePrice: isPackageBooking ? packageGrossPrice : effectivePackagePrice,
             appointmentStart: booking.appointment_start,
             appointmentEnd: booking.appointment_end,
             appointmentDate: formatDate(booking.appointment_start),
@@ -6023,16 +6491,22 @@ function BookingDetailPopupContent({
             addonsDuration: effAddonsDuration,
             extraMinutes: effExtraMinutes,
             extraPrice: extraPrice,
-            addons: effAddons.map((a, idx) => ({
-              name: String(a.name ?? a.addon_name ?? `Addon #${idx + 1}`),
-              price: parseFloat(String(a.price ?? a.base_price ?? '0')) || 0,
-              duration: Number(a.duration_minutes ?? a.duration ?? 0),
-            })),
+            addons: isPackageBooking
+              ? packageAddonsList.map((a) => ({
+                  name: a.name,
+                  price: 0,
+                  duration: a.duration,
+                }))
+              : discountedBreakdown.addons.map((a) => ({
+                  name: a.name,
+                  price: a.actualPrice,
+                  duration: a.duration,
+                })),
             currency: currency,
-            subtotal: isPackageBooking && effectivePackagePrice > 0 ? effectivePackagePrice : subtotalPrice,
+            subtotal: isPackageBooking ? packageGrossPrice : (computedTotal + discountAmount),
             discount: discountAmount,
             discountRequestedBy: String((detail as any)?.discount_requested_by || booking.discount_requested_by || (pricingObj as any)?.discount_requested_by || '') || null,
-            totalAmount: isPackageBooking && effectivePackagePrice > 0 ? effectivePackagePrice : computedTotal,
+            totalAmount: isPackageBooking ? packageFinalTotal : computedTotal,
             status: 'completed',
             paymentStatus: String(detail?.payment_status ?? booking.payment_status ?? 'success'),
             paymentMethod: isCourseRedemption ? (subPaymentMethod || 'Course Package') : (isGiftVoucherBooking ? 'gift voucher' : (booking.payment_method || booking.payment_provider || 'Desk Payment')),

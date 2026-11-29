@@ -4,7 +4,6 @@ import { DEFAULT_TIMEZONE as KUWAIT_TZ } from '@/lib/datetime';
 import { normalizeBranchName } from '@/lib/branches';
 import React, { useEffect, useMemo, useRef } from 'react';
 import { Printer, X } from 'lucide-react';
-import { allocateProportionalDiscount } from '@/lib/discount';
 
 export interface BookingReceiptData {
   bookingNumber?: string | null;
@@ -311,17 +310,26 @@ export function BookingReceiptModal({ data, onClose }: BookingReceiptModalProps)
     0
   );
 
-  const subtotalNum = isPackageServiceBooking && resolvedPackagePrice > 0
-    ? resolvedPackagePrice
-    : data.subtotal != null
-    ? (parseFloat(String(data.subtotal)) || 0)
-    : (totalAmountNum + discountNum);
+  // Always anchor Total to the authoritative totalAmount when > 0 so discount is NEVER subtracted twice
+  // and discounted package bookings show the actual post-discount paid total (not pre-discount package price).
+  const totalNum = totalAmountNum > 0
+    ? totalAmountNum
+    : (isPackageServiceBooking && resolvedPackagePrice > 0
+        ? Math.max(0, resolvedPackagePrice - discountNum)
+        : Math.max(0, (parseFloat(String(data.subtotal ?? '0')) || 0) - discountNum));
 
-  const totalNum = isPackageServiceBooking && resolvedPackagePrice > 0
-    ? resolvedPackagePrice
-    : Math.max(0, subtotalNum - discountNum);
+  const rawPassedSubtotal = data.subtotal != null ? (parseFloat(String(data.subtotal)) || 0) : 0;
+  const expectedSubtotal = totalNum + discountNum;
+  const subtotalNum = totalAmountNum > 0
+    ? expectedSubtotal
+    : (isPackageServiceBooking && resolvedPackagePrice > 0
+        ? resolvedPackagePrice
+        : (rawPassedSubtotal > 0 ? rawPassedSubtotal : expectedSubtotal));
 
   const finalTotalNum = totalNum;
+  const displayPackagePrice = isPackageServiceBooking
+    ? (subtotalNum > 0 ? subtotalNum : resolvedPackagePrice)
+    : resolvedPackagePrice;
 
   // For voucher bookings show the voucher code; for all others show the booking number.
   // Fall back to invoice number only as a last resort.
@@ -341,7 +349,8 @@ export function BookingReceiptModal({ data, onClose }: BookingReceiptModalProps)
     data.isVoucherRedemption || data.isVoucherPackage
   );
 
-  // For regular services: compute individual service prices (proportionally discounted if needed)
+  // For regular services: show actual (pre-discount) prices so line items sum cleanly to Sub total,
+  // followed by Discount and Total / Final Total.
   const { itemsList, displayAddons, displayExtraPrice } = useMemo(() => {
     const rawItems = (data.services && data.services.length > 0)
       ? data.services.map((sv) => {
@@ -360,7 +369,7 @@ export function BookingReceiptModal({ data, onClose }: BookingReceiptModalProps)
           };
         })
       : (() => {
-          let dispPrice = servicePriceNum > 0 ? servicePriceNum : totalAmountNum;
+          let dispPrice = servicePriceNum > 0 ? servicePriceNum : (totalAmountNum + discountNum);
           if (addonsTotal > 0 || extraPriceNum > 0) {
             const grossTotal = totalAmountNum + discountNum;
             if (dispPrice === totalAmountNum || dispPrice === grossTotal) {
@@ -380,37 +389,6 @@ export function BookingReceiptModal({ data, onClose }: BookingReceiptModalProps)
       numPrice: parseFloat(String(a.price ?? 0)) || 0,
     }));
 
-    const itemsSum =
-      rawItems.reduce((s, it) => s + it.price, 0) +
-      rawAddons.reduce((s, a) => s + a.numPrice, 0) +
-      (extraPriceNum > 0 ? extraPriceNum : 0);
-
-    // If a discount was applied and the passed line items still sum to pre-discount subtotal,
-    // proportionally allocate the discount across services, addons, and extra time.
-    if (discountNum > 0 && Math.abs(itemsSum - subtotalNum) <= 0.02 && Math.abs(itemsSum - totalNum) > 0.02) {
-      const amounts = [
-        ...rawItems.map((it) => it.price),
-        ...rawAddons.map((a) => a.numPrice),
-        ...(extraPriceNum > 0 ? [extraPriceNum] : []),
-      ];
-      const alloc = allocateProportionalDiscount(amounts, discountNum);
-      let idx = 0;
-      const discountedItems = rawItems.map((it) => ({
-        ...it,
-        price: alloc[idx++]?.discountedPrice ?? it.price,
-      }));
-      const discountedAddons = rawAddons.map((a) => ({
-        ...a,
-        numPrice: alloc[idx++]?.discountedPrice ?? a.numPrice,
-      }));
-      const discountedExtra = extraPriceNum > 0 ? (alloc[idx]?.discountedPrice ?? extraPriceNum) : extraPriceNum;
-      return {
-        itemsList: discountedItems,
-        displayAddons: discountedAddons,
-        displayExtraPrice: discountedExtra,
-      };
-    }
-
     return {
       itemsList: rawItems,
       displayAddons: rawAddons,
@@ -425,8 +403,6 @@ export function BookingReceiptModal({ data, onClose }: BookingReceiptModalProps)
     data.totalDuration,
     servicePriceNum,
     totalAmountNum,
-    subtotalNum,
-    totalNum,
     addonsTotal,
     extraPriceNum,
     discountNum,
@@ -654,7 +630,7 @@ export function BookingReceiptModal({ data, onClose }: BookingReceiptModalProps)
                     </span>
                   </div>
                   <span className="font-mono shrink-0 text-right pl-2">
-                    {resolvedPackagePrice.toFixed(2)}
+                    {displayPackagePrice.toFixed(2)}
                   </span>
                 </div>
 

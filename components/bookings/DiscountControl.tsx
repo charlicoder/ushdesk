@@ -23,6 +23,7 @@ export interface DiscountControlProps {
   discountRequestedBy: string;
   onDiscountRequestedByChange: (val: string) => void;
   previewItems?: DiscountPreviewItem[];
+  hideItemBreakdown?: boolean;
   compact?: boolean;
 }
 
@@ -37,6 +38,7 @@ export function DiscountControl({
   discountRequestedBy,
   onDiscountRequestedByChange,
   previewItems = [],
+  hideItemBreakdown = false,
   compact = false,
 }: DiscountControlProps) {
   const [requesters, setRequesters] = useState<string[]>(() =>
@@ -168,7 +170,7 @@ export function DiscountControl({
             <span>Discount applied ({discountRequestedBy})</span>
             <span className="font-mono">-{fmtKwd3(parsedDiscount)} {currency}</span>
           </div>
-          {proportionalPreview.length > 0 && (
+          {!hideItemBreakdown && proportionalPreview.length > 0 && (
             <div className="border-t border-emerald-500/20 pt-1.5 space-y-0.5">
               <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
                 Proportional Item Prices

@@ -1517,19 +1517,28 @@ function VoucherDetailModal({
   }, [primaryVoucherServiceId, voucher.id, voucher.service_data?.name, voucher.service_data?.base_price, token]);
 
   const physicalItems: OrderedItem[] = useMemo(() => {
-    if (Array.isArray(voucher.ordered_items) && voucher.ordered_items.length > 0) {
-      return voucher.ordered_items;
+    const rawOrdered = voucher.ordered_items as unknown;
+    const fromOrdered: OrderedItem[] = Array.isArray(rawOrdered)
+      ? rawOrdered.filter((x): x is OrderedItem => Boolean(x && typeof x === 'object'))
+      : rawOrdered && typeof rawOrdered === 'object' && Array.isArray((rawOrdered as any).items)
+      ? (rawOrdered as any).items.filter((x: unknown): x is OrderedItem => Boolean(x && typeof x === 'object'))
+      : rawOrdered && typeof rawOrdered === 'object' && ((rawOrdered as any).name || (rawOrdered as any).name_en || (rawOrdered as any).product_id)
+      ? [rawOrdered as OrderedItem]
+      : [];
+    if (fromOrdered.length > 0) {
+      return fromOrdered;
     }
     const pd = (voucher as any).product_data;
-    if (pd && typeof pd === 'object' && (pd.name || pd.price)) {
+    if (pd && typeof pd === 'object' && (pd.name || pd.name_en || pd.price || pd.id)) {
       return [
         {
           product_id: pd.id,
-          name: pd.name || 'Physical Gift Product',
+          name: pd.name || pd.name_en || 'Physical Gift Product',
+          name_en: pd.name_en,
           price: pd.price ?? 0,
           quantity: Number(pd.quantity ?? 1) || 1,
           total_price: pd.total_price ?? pd.price ?? 0,
-          image: pd.image ?? null,
+          image: pd.image ?? pd.image1 ?? null,
           currency: pd.currency || voucher.currency,
         },
       ];
@@ -1568,7 +1577,25 @@ function VoucherDetailModal({
     return [];
   }, [fetchedPackageDetail, inlineIncludedServices]);
 
+  const isMultiServiceVoucher = (voucher.services?.length ?? 0) > 1;
+
+  const isExplicitPackageFlag = useMemo(() => {
+    if (isMultiServiceVoucher) return false;
+    const rawSd = (voucher.service_data ?? voucher.services?.[0]?.service_data ?? {}) as Record<string, any>;
+    return Boolean(
+      fetchedPackageDetail ||
+      rawSd.is_packaged_services === true ||
+      String(rawSd.is_packaged_services ?? '').toLowerCase() === 'true' ||
+      rawSd.is_packaged === true ||
+      String(rawSd.is_packaged ?? '').toLowerCase() === 'true' ||
+      packageIncludedServices.length > 0 ||
+      (Array.isArray(rawSd.included_addons) && rawSd.included_addons.length > 0) ||
+      (Array.isArray(rawSd.package_addons) && rawSd.package_addons.length > 0)
+    );
+  }, [isMultiServiceVoucher, fetchedPackageDetail, voucher.service_data, voucher.services, packageIncludedServices.length]);
+
   const inlineIncludedAddons: Array<{ id: string; name: string; duration_minutes: number; price?: string | number }> = useMemo(() => {
+    if (!isExplicitPackageFlag) return [];
     const rawSd = (voucher.service_data ?? voucher.services?.[0]?.service_data ?? {}) as Record<string, any>;
     const rawAddons = Array.isArray(rawSd.included_addons)
       ? rawSd.included_addons
@@ -1587,9 +1614,10 @@ function VoucherDetailModal({
       duration_minutes: Number(a.duration_minutes ?? a.addon_duration ?? a.duration ?? 0) || 0,
       price: a.price ?? a.addon_price ?? 0,
     }));
-  }, [voucher.service_data, voucher.services, voucher.addons]);
+  }, [isExplicitPackageFlag, voucher.service_data, voucher.services, voucher.addons]);
 
   const packageIncludedAddons = useMemo(() => {
+    if (!isExplicitPackageFlag) return [];
     if (fetchedPackageDetail && (fetchedPackageDetail.included_addons?.length ?? 0) > 0) {
       return fetchedPackageDetail.included_addons!;
     }
@@ -1597,26 +1625,19 @@ function VoucherDetailModal({
       return inlineIncludedAddons;
     }
     return [];
-  }, [fetchedPackageDetail, inlineIncludedAddons]);
+  }, [isExplicitPackageFlag, fetchedPackageDetail, inlineIncludedAddons]);
 
-  const isPackageVoucher = useMemo(() => {
-    const rawSd = (voucher.service_data ?? voucher.services?.[0]?.service_data ?? {}) as Record<string, any>;
-    return Boolean(
-      fetchedPackageDetail ||
-      rawSd.is_packaged_services === true ||
-      String(rawSd.is_packaged_services ?? '').toLowerCase() === 'true' ||
-      rawSd.is_packaged === true ||
-      String(rawSd.is_packaged ?? '').toLowerCase() === 'true' ||
-      packageIncludedServices.length > 0 ||
-      packageIncludedAddons.length > 0
-    );
-  }, [fetchedPackageDetail, voucher.service_data, voucher.services, packageIncludedServices.length, packageIncludedAddons.length]);
+  const isPackageVoucher = isExplicitPackageFlag;
 
   const packageName =
     voucher.service_data?.name ||
     voucher.services?.[0]?.service_data?.name ||
     fetchedPackageDetail?.name ||
     'Spa Package';
+
+  const voucherDiscountNum = parseFloat(String(voucher.discount ?? '0')) || 0;
+  const hasVoucherDiscount = voucherDiscountNum > 0;
+  const voucherTotalNum = parseFloat(String(voucher.total_amount ?? '0')) || 0;
 
   const packageOrServicePrice = useMemo(() => {
     const fromSvcEntry = getVoucherServicePrice(voucher.services?.[0]);
@@ -2446,28 +2467,44 @@ function VoucherDetailModal({
               </div>
 
               {/* Ordered Items & Services */}
-              {(Boolean(physicalItems.length) || Boolean(voucher.service_data?.name) || Boolean(voucher.service_id) || Boolean(voucher.addons?.length)) && (
+              {(Boolean(physicalItems.length) || Boolean(voucher.services?.length) || Boolean(voucher.service_data?.name) || Boolean(voucher.service_id) || Boolean(voucher.addons?.length)) && (
                 <div>
                   <p className="text-xs font-bold uppercase tracking-wider text-foreground mb-2 flex items-center gap-1.5">
                     <Package className="h-3.5 w-3.5 text-primary" />
                     Gift Items
-                    {physicalItems.length > 0 ? ` (${physicalItems.length})` : ''}
                   </p>
                   <div className="space-y-3">
                     {/* Physical Products */}
                     {physicalItems.length > 0 && (
                       <div className="space-y-2">
                         {physicalItems.map((item, i) => (
-                          <div key={i} className="flex items-center gap-3 rounded-xl border border-border/60 bg-card p-3">
+                          <div key={(item as any).product_id || `phys-${i}`} className="flex items-center gap-3 rounded-xl border border-border/60 bg-card p-3">
                             {item.image && (
                               <img src={item.image} alt={item.name_en || item.name} className="h-12 w-12 rounded-lg object-cover shrink-0"
                                 onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }} />
                             )}
                             <div className="flex-1 min-w-0">
+                              <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400 mb-0.5">
+                                <Package className="h-3 w-3" />Physical Product
+                              </div>
                               <p className="font-semibold text-xs text-foreground truncate">{item.name_en || item.name || 'Item'}</p>
-                              <p className="text-[11px] text-muted-foreground">Qty: {item.quantity ?? 1} · {formatAmount(item.price, item.currency || voucher.currency)}</p>
+                              <p className="text-[11px] text-muted-foreground">
+                                Qty: {item.quantity ?? 1} · {formatAmount(item.price, item.currency || voucher.currency)}
+                              </p>
                             </div>
-                            <span className="text-xs font-bold text-foreground shrink-0">{formatAmount(item.total_price ?? item.price, item.currency || voucher.currency)}</span>
+                            <span className="text-xs font-bold text-foreground shrink-0">
+                              {formatAmount(
+                                hasVoucherDiscount && (item as any).discounted_price != null && (item as any).discounted_price !== ''
+                                  ? (item as any).discounted_price
+                                  : (item.total_price ?? item.price),
+                                item.currency || voucher.currency
+                              )}
+                              {hasVoucherDiscount && (item as any).discounted_price != null && (item as any).discounted_price !== '' && (
+                                <span className="ml-1 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                  (discounted)
+                                </span>
+                              )}
+                            </span>
                           </div>
                         ))}
                       </div>
@@ -2495,7 +2532,17 @@ function VoucherDetailModal({
                               <p className="font-bold text-sm text-foreground">{packageName}</p>
                             </div>
                             <span className="text-xs font-bold text-foreground shrink-0 font-mono">
-                              {formatAmount(packageOrServicePrice, voucher.service_data?.currency || voucher.currency)}
+                              {formatAmount(
+                                hasVoucherDiscount && voucherTotalNum > 0
+                                  ? voucherTotalNum
+                                  : packageOrServicePrice,
+                                voucher.service_data?.currency || voucher.currency
+                              )}
+                              {hasVoucherDiscount && (
+                                <span className="ml-1 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 font-sans">
+                                  (discounted)
+                                </span>
+                              )}
                             </span>
                           </div>
 
@@ -2582,60 +2629,204 @@ function VoucherDetailModal({
                       </div>
                     ) : (
                     <>
-                    {/* Multi-service voucher: every gifted service with its own add-ons / extra time */}
-                    {(voucher.services?.length ?? 0) > 1 && (
-                      <div className="space-y-2.5">
-                        {voucher.services!.map((sv, i) => (
-                          <div key={`${sv.service_id ?? 'svc'}-${i}`} className="rounded-xl border border-border/60 bg-card p-3.5 space-y-2">
-                            <div className="flex items-start justify-between gap-2">
-                              <div>
-                                <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-violet-500 mb-0.5">
-                                  <Sparkles className="h-3 w-3" />Spa Service {i + 1}
+                    {/* Multi-service voucher: every gifted service with its own room, extra time & add-ons */}
+                    {isMultiServiceVoucher && (() => {
+                      const shownAddonKeys = new Set<string>();
+                      for (const sv of voucher.services || []) {
+                        for (const a of sv.addons || []) {
+                          const k = String((a as any).addon_id || a.id || a.name || '').trim().toLowerCase();
+                          if (k) shownAddonKeys.add(k);
+                        }
+                      }
+                      const remainingVoucherAddons = (voucher.addons || []).filter((a) => {
+                        const k = String((a as any).addon_id || a.id || a.name || '').trim().toLowerCase();
+                        return k && !shownAddonKeys.has(k);
+                      });
+                      const anyServiceHasExtraTime = (voucher.services || []).some((sv) => Number(sv.extra_time) > 0);
+                      return (
+                        <div className="space-y-2.5">
+                          {voucher.services!.map((sv, i) => {
+                            const svArr = (sv as any).service_arrangement_data;
+                            const svRoomName =
+                              svArr?.arrangement_name ||
+                              svArr?.room ||
+                              svArr?.name ||
+                              voucher.service_arrangement_data?.arrangement_name ||
+                              '';
+                            const svDur = Number((sv.service_data as any)?.duration_minutes ?? (sv.service_data as any)?.duration ?? 0);
+                            return (
+                              <div key={`${sv.service_id ?? 'svc'}-${i}`} className="rounded-xl border border-border/60 bg-card p-3.5 space-y-2">
+                                <div className="flex items-start justify-between gap-2">
+                                  <div>
+                                    <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-violet-500 mb-0.5">
+                                      <Sparkles className="h-3 w-3" />Spa Service {i + 1}
+                                    </div>
+                                    <p className="font-bold text-sm text-foreground">{sv.service_data?.name || 'Service'}</p>
+                                  </div>
+                                  {(() => {
+                                    const rawDisc = (sv as any).discounted_price;
+                                    const dispPrice =
+                                      hasVoucherDiscount && rawDisc != null && rawDisc !== ''
+                                        ? parseFloat(String(rawDisc)) || 0
+                                        : getVoucherServicePrice(sv);
+                                    return dispPrice > 0 ? (
+                                      <span className="text-xs font-bold text-foreground shrink-0">
+                                        {formatAmount(dispPrice, sv.service_data?.currency || voucher.currency)}
+                                        {hasVoucherDiscount && (
+                                          <span className="ml-1 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                            (discounted)
+                                          </span>
+                                        )}
+                                      </span>
+                                    ) : null;
+                                  })()}
                                 </div>
-                                <p className="font-bold text-sm text-foreground">{sv.service_data?.name || 'Service'}</p>
+                                <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                                  {svDur > 0 && (
+                                    <span className="flex items-center gap-1">
+                                      <Clock className="h-3 w-3 text-primary" />{svDur} min
+                                    </span>
+                                  )}
+                                  {voucher.branch_data?.name && (
+                                    <span className="flex items-center gap-1">
+                                      <Building className="h-3 w-3 text-muted-foreground" />{normalizeBranchName(voucher.branch_data.name)}
+                                    </span>
+                                  )}
+                                  {svRoomName && (
+                                    <span className="rounded-md bg-muted px-2 py-0.5 text-[11px] font-medium text-foreground">
+                                      {svRoomName}
+                                    </span>
+                                  )}
+                                </div>
+                                {Number(sv.extra_time) > 0 && (
+                                  <div className="pt-2 border-t border-border/50 flex items-center justify-between text-xs">
+                                    <span className="flex items-center gap-1.5 text-muted-foreground">
+                                      <Timer className="h-3.5 w-3.5 text-amber-500" />
+                                      <span className="font-medium text-foreground">Extra Time:</span>
+                                      <span className="font-semibold text-foreground">+{sv.extra_time} min</span>
+                                    </span>
+                                    {Number(sv.price_for_extra_time) > 0 && (
+                                      <span className="font-semibold text-foreground">
+                                        {formatAmount(
+                                          (hasVoucherDiscount &&
+                                            ((sv as any).discounted_price_for_extra_time != null && (sv as any).discounted_price_for_extra_time !== ''
+                                              ? (sv as any).discounted_price_for_extra_time
+                                              : (sv as any).discounted_extra_price != null && (sv as any).discounted_extra_price !== ''
+                                              ? (sv as any).discounted_extra_price
+                                              : sv.price_for_extra_time) ||
+                                            sv.price_for_extra_time) as any,
+                                          voucher.currency
+                                        )}
+                                        {hasVoucherDiscount && (
+                                          <span className="ml-1 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                            (discounted)
+                                          </span>
+                                        )}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                                {(sv.addons?.length ?? 0) > 0 && (
+                                  <div className="space-y-1.5 pt-2 border-t border-border/50">
+                                    <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1">
+                                      <Sparkles className="h-3 w-3 text-violet-500" />Add-ons ({sv.addons!.length})
+                                    </p>
+                                    {sv.addons!.map((addon, idx) => (
+                                      <div key={addon.id || `a-${idx}`} className="flex items-center justify-between rounded-lg border border-border/40 bg-muted/20 px-2.5 py-1.5 text-xs">
+                                        <div>
+                                          <span className="font-medium text-foreground">{addon.name}</span>
+                                          {(addon.duration_minutes || (addon as any).duration) ? (
+                                            <span className="text-[11px] text-muted-foreground block">
+                                              {addon.duration_minutes || (addon as any).duration} min
+                                            </span>
+                                          ) : null}
+                                        </div>
+                                        <span className="font-semibold text-foreground shrink-0 ml-2">
+                                          {formatAmount(
+                                            hasVoucherDiscount && (addon as any).discounted_price != null && (addon as any).discounted_price !== ''
+                                              ? (addon as any).discounted_price
+                                              : addon.price,
+                                            addon.currency || voucher.currency
+                                          )}
+                                          {hasVoucherDiscount && (
+                                            <span className="ml-1 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                              (discounted)
+                                            </span>
+                                          )}
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
                               </div>
-                              {getVoucherServicePrice(sv) > 0 ? (
-                                <span className="text-xs font-bold text-foreground shrink-0">
-                                  {formatAmount(getVoucherServicePrice(sv), sv.service_data?.currency || voucher.currency)}
+                            );
+                          })}
+
+                          {/* Fallback top-level Extra Time if not stored per-service */}
+                          {!anyServiceHasExtraTime && Boolean(voucher.extra_time && Number(voucher.extra_time) > 0) && (
+                            <div className="rounded-xl border border-border/60 bg-card p-3.5 flex items-center justify-between text-xs">
+                              <div className="flex items-center gap-1.5 text-muted-foreground">
+                                <Timer className="h-3.5 w-3.5 text-amber-500" />
+                                <span className="font-medium text-foreground">Extra Time:</span>
+                                <span className="font-semibold text-foreground">+{voucher.extra_time} min</span>
+                              </div>
+                              {voucher.price_for_extra_time && Number(voucher.price_for_extra_time) > 0 ? (
+                                <span className="font-semibold text-foreground">
+                                  {formatAmount(
+                                    (hasVoucherDiscount
+                                      ? ((voucher as any).discounted_price_for_extra_time ??
+                                          (voucher.services?.[0] as any)?.discounted_price_for_extra_time ??
+                                          (voucher.services?.[0] as any)?.discounted_extra_price ??
+                                          voucher.price_for_extra_time)
+                                      : voucher.price_for_extra_time) as any,
+                                    voucher.currency
+                                  )}
+                                  {hasVoucherDiscount && (
+                                    <span className="ml-1 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                      (discounted)
+                                    </span>
+                                  )}
                                 </span>
                               ) : null}
                             </div>
-                            {Number((sv.service_data as any)?.duration_minutes) > 0 && (
-                              <span className="flex items-center gap-1 text-xs text-muted-foreground">
-                                <Clock className="h-3 w-3 text-primary" />{(sv.service_data as any).duration_minutes} min
-                              </span>
-                            )}
-                            {Number(sv.extra_time) > 0 && (
-                              <div className="pt-2 border-t border-border/50 flex items-center justify-between text-xs">
-                                <span className="flex items-center gap-1.5 text-muted-foreground">
-                                  <Timer className="h-3.5 w-3.5 text-amber-500" />
-                                  <span className="font-medium text-foreground">Extra Time:</span>
-                                  <span className="font-semibold text-foreground">+{sv.extra_time} min</span>
-                                </span>
-                                {Number(sv.price_for_extra_time) > 0 && (
-                                  <span className="font-semibold text-foreground">{formatAmount(sv.price_for_extra_time as any, voucher.currency)}</span>
-                                )}
-                              </div>
-                            )}
-                            {(sv.addons?.length ?? 0) > 0 && (
-                              <div className="space-y-1.5 pt-2 border-t border-border/50">
-                                <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1">
-                                  <Sparkles className="h-3 w-3 text-violet-500" />Add-ons ({sv.addons!.length})
-                                </p>
-                                {sv.addons!.map((addon, idx) => (
-                                  <div key={addon.id || `a-${idx}`} className="flex items-center justify-between rounded-lg border border-border/40 bg-muted/20 px-2.5 py-1.5 text-xs">
+                          )}
+
+                          {/* Voucher-level Add-ons not already listed under an individual service */}
+                          {remainingVoucherAddons.length > 0 && (
+                            <div className="rounded-xl border border-border/60 bg-card p-3.5 space-y-1.5">
+                              <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1">
+                                <Sparkles className="h-3 w-3 text-violet-500" />Add-ons ({remainingVoucherAddons.length})
+                              </p>
+                              {remainingVoucherAddons.map((addon, idx) => (
+                                <div key={addon.id || `va-${idx}`} className="flex items-center justify-between rounded-lg border border-border/40 bg-muted/20 px-2.5 py-1.5 text-xs">
+                                  <div>
                                     <span className="font-medium text-foreground">{addon.name}</span>
-                                    <span className="font-semibold text-foreground shrink-0 ml-2">
-                                      {formatAmount(addon.price, addon.currency || voucher.currency)}
-                                    </span>
+                                    {(addon.duration_minutes || (addon as any).duration) ? (
+                                      <span className="text-[11px] text-muted-foreground block">
+                                        {addon.duration_minutes || (addon as any).duration} min
+                                      </span>
+                                    ) : null}
                                   </div>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    )}
+                                  <span className="font-semibold text-foreground shrink-0 ml-2">
+                                    {formatAmount(
+                                      hasVoucherDiscount && (addon as any).discounted_price != null && (addon as any).discounted_price !== ''
+                                        ? (addon as any).discounted_price
+                                        : addon.price,
+                                      addon.currency || voucher.currency
+                                    )}
+                                    {hasVoucherDiscount && (
+                                      <span className="ml-1 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                        (discounted)
+                                      </span>
+                                    )}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {(voucher.service_data?.name || voucher.service_id) && !((voucher.services?.length ?? 0) > 1) && (
                       <div className="rounded-xl border border-border/60 bg-card overflow-hidden">
@@ -2653,7 +2844,30 @@ function VoucherDetailModal({
                             </div>
                             {(packageOrServicePrice > 0 || voucher.service_data?.base_price || voucher.service_data?.price || voucher.total_amount) && (
                               <span className="text-xs font-bold text-foreground shrink-0">
-                                {formatAmount(packageOrServicePrice || voucher.service_data?.base_price || voucher.service_data?.price || voucher.total_amount, voucher.service_data?.currency || voucher.currency)}
+                                {formatAmount(
+                                  (() => {
+                                    const s0 = voucher.services?.[0] as any;
+                                    if (hasVoucherDiscount && s0?.discounted_price != null && s0.discounted_price !== '') {
+                                      return parseFloat(String(s0.discounted_price)) || 0;
+                                    }
+                                    if (hasVoucherDiscount && voucherTotalNum > 0) {
+                                      const addonsSum = (voucher.addons || []).reduce(
+                                        (acc, a) => acc + (parseFloat(String((a as any).discounted_price ?? a.price ?? 0)) || 0),
+                                        0
+                                      );
+                                      const extNum = parseFloat(String(voucher.price_for_extra_time ?? 0)) || 0;
+                                      const derived = Math.max(0, Math.round((voucherTotalNum - addonsSum - extNum) * 1000) / 1000);
+                                      if (derived > 0) return derived;
+                                    }
+                                    return packageOrServicePrice || voucher.service_data?.base_price || voucher.service_data?.price || voucher.total_amount;
+                                  })(),
+                                  voucher.service_data?.currency || voucher.currency
+                                )}
+                                {hasVoucherDiscount && (
+                                  <span className="ml-1 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                    (discounted)
+                                  </span>
+                                )}
                               </span>
                             )}
                           </div>
@@ -2696,7 +2910,20 @@ function VoucherDetailModal({
                               </div>
                               {voucher.price_for_extra_time && Number(voucher.price_for_extra_time) > 0 ? (
                                 <span className="font-semibold text-foreground">
-                                  {formatAmount(voucher.price_for_extra_time, voucher.currency)}
+                                  {formatAmount(
+                                    (hasVoucherDiscount
+                                      ? ((voucher as any).discounted_price_for_extra_time ??
+                                          (voucher.services?.[0] as any)?.discounted_price_for_extra_time ??
+                                          (voucher.services?.[0] as any)?.discounted_extra_price ??
+                                          voucher.price_for_extra_time)
+                                      : voucher.price_for_extra_time) as any,
+                                    voucher.currency
+                                  )}
+                                  {hasVoucherDiscount && (
+                                    <span className="ml-1 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                      (discounted)
+                                    </span>
+                                  )}
                                 </span>
                               ) : null}
                             </div>
@@ -2718,7 +2945,17 @@ function VoucherDetailModal({
                                       ) : null}
                                     </div>
                                     <span className="font-semibold text-foreground shrink-0 ml-2">
-                                      {formatAmount(addon.price, addon.currency || voucher.currency)}
+                                      {formatAmount(
+                                        hasVoucherDiscount && (addon as any).discounted_price != null && (addon as any).discounted_price !== ''
+                                          ? (addon as any).discounted_price
+                                          : addon.price,
+                                        addon.currency || voucher.currency
+                                      )}
+                                      {hasVoucherDiscount && (
+                                        <span className="ml-1 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                          (discounted)
+                                        </span>
+                                      )}
                                     </span>
                                   </div>
                                 ))}

@@ -69,8 +69,9 @@ export function validateDiscountInput(
 }
 
 /**
- * Proportionally allocate `discount` across `amounts` with 0.001 KWD penny
- * reconciliation on the largest item so:
+ * Proportionally allocate `discount` across `amounts` using round figures
+ * (nearest whole unit) and reconcile any rounding difference by adding or
+ * subtracting the remainder on the FIRST positive item (first service) so:
  *   sum(discountAmount) === discount
  *   sum(discountedPrice) === sum(amounts) - discount
  */
@@ -96,25 +97,21 @@ export function allocateProportionalDiscount(
 
   const shares = orig.map((amt) => {
     if (amt <= 0) return 0;
-    return Math.min(amt, round3((amt * disc) / total));
+    const rounded = Math.round((amt * disc) / total);
+    return round3(Math.min(amt, Math.max(0, rounded)));
   });
 
   const shareSum = round3(shares.reduce((s, x) => s + x, 0));
-  const diff = round3(disc - shareSum);
+  let diff = round3(disc - shareSum);
   if (diff !== 0) {
-    let largestIdx = -1;
-    let largestVal = -1;
-    orig.forEach((amt, i) => {
-      if (amt > largestVal) {
-        largestVal = amt;
-        largestIdx = i;
-      }
-    });
-    if (largestIdx >= 0) {
-      const adjusted = round3(shares[largestIdx] + diff);
-      if (adjusted >= 0 && adjusted <= orig[largestIdx]) {
-        shares[largestIdx] = adjusted;
-      }
+    // Adjust the FIRST positive item (first service); spill only if clamping is needed
+    for (let i = 0; i < orig.length && diff !== 0; i++) {
+      if (orig[i] <= 0) continue;
+      const proposed = round3(shares[i] + diff);
+      const clamped = round3(Math.min(orig[i], Math.max(0, proposed)));
+      const applied = round3(clamped - shares[i]);
+      shares[i] = clamped;
+      diff = round3(diff - applied);
     }
   }
 

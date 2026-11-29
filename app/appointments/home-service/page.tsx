@@ -1489,6 +1489,10 @@ function buildScheduleFromApi(
   type BkEntry = { isHome?: boolean; startMin: number; endMin: number; client?: string; service?: string; startLabel: string; endLabel: string; duration: string; reference?: string; status: string };
   const bookingMap: Record<string, BkEntry[]> = {};
   for (const bk of bookings) {
+    const bkStatusLower = String(bk.status ?? '').toLowerCase().trim();
+    if (bkStatusLower === 'cancelled' || bkStatusLower === 'canceled' || bkStatusLower === 'refunded' || bkStatusLower === 'parked' || bkStatusLower === 'no_show') {
+      continue;
+    }
     const primaryId = bk.therapist_id ? String(bk.therapist_id).toLowerCase().trim() : '';
     const s = kuwaitWallClockDate(bk.start); const e = kuwaitWallClockDate(bk.end);
     const sm = s.getUTCHours() * 60 + s.getUTCMinutes(); const em = e.getUTCHours() * 60 + e.getUTCMinutes();

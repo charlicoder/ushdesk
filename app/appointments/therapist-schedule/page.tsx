@@ -19,6 +19,7 @@ import {
 } from '@/components/bookings/NewAppointmentBookingModal';
 import { computeMaxContiguousMinutes } from '@/lib/booking-duration';
 import { BookingDetailModal } from '@/components/bookings/BookingDetailModal';
+import { BookingErrorAlertModal } from '@/components/bookings/BookingErrorAlertModal';
 import { TherapistDayWorkingHoursModal } from '@/components/employees/DaySlotDetailModal';
 
 // ── Types ──────────────────────────────────────────────────────────────────────
@@ -1507,6 +1508,7 @@ export default function TherapistSchedulePage() {
 
   // Drag-and-drop state for bookings / sessions / couple therapists
   const [draggedBooking, setDraggedBooking] = useState<DraggedBookingData | null>(null);
+  const [reassignError, setReassignError] = useState<string | null>(null);
   const [dragOverBookingSlot, setDragOverBookingSlot] = useState<{
     therapistId: string;
     time: string;
@@ -1826,12 +1828,52 @@ export default function TherapistSchedulePage() {
     // Branch hours take priority over therapist-shift-derived grid
     const openT  = selectedBranchInfo?.opening_time ?? apiGrid?.start  ?? '09:00';
     const closeT = selectedBranchInfo?.closing_time ?? apiGrid?.end    ?? '22:00';
-    // Normalise to HH:MM (strip seconds if present)
-    const trim = (t: string) => t.substring(0, 5);
+    const slotDur = (apiGrid?.slot_duration_minutes ?? 30) as 30 | 60;
+    const toMins = (t: string) => {
+      const [h, m] = t.substring(0, 5).split(':').map(Number);
+      return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
+    };
+    let startMin = toMins(openT);
+    let endMin   = toMins(closeT);
+
+    // Never hide confirmed/active bookings that fall outside normal branch hours:
+    // expand the grid bounds if any non-break booking on this day starts earlier or ends later.
+    for (const bk of scheduleData?.bookings ?? []) {
+      const st = String(bk.status ?? (bk as any).booking_status ?? '').toLowerCase().trim();
+      const bt = String(bk.booking_type ?? '').toLowerCase().trim();
+      if (st === 'break_time' || bt === 'break_time' || (bk as any).is_break) continue;
+      const windows: { s?: string; e?: string }[] = Array.isArray((bk as any).sessions) && (bk as any).sessions.length > 0
+        ? (bk as any).sessions.map((sess: any) => ({
+            s: sess.appointment_start || sess.start || bk.start,
+            e: sess.appointment_end || sess.end || bk.end,
+          }))
+        : [{ s: bk.start, e: bk.end }];
+      for (const w of windows) {
+        if (w.s) {
+          const d = kuwaitWallClockDate(w.s);
+          if (!isNaN(d.getTime())) {
+            const sm = Math.floor((d.getUTCHours() * 60 + d.getUTCMinutes()) / slotDur) * slotDur;
+            if (sm < startMin) startMin = sm;
+          }
+        }
+        if (w.e) {
+          const d = kuwaitWallClockDate(w.e);
+          if (!isNaN(d.getTime())) {
+            const em = Math.min(24 * 60, Math.ceil((d.getUTCHours() * 60 + d.getUTCMinutes()) / slotDur) * slotDur);
+            if (em > endMin) endMin = em;
+          }
+        }
+      }
+    }
+
+    const fmtHHMM = (mins: number) => {
+      const clamped = Math.max(0, Math.min(24 * 60 - 1, mins));
+      return `${String(Math.floor(clamped / 60)).padStart(2, '0')}:${String(clamped % 60).padStart(2, '0')}`;
+    };
     return {
-      start:                trim(openT),
-      end:                  trim(closeT),
-      slot_duration_minutes: (apiGrid?.slot_duration_minutes ?? 30) as 30 | 60,
+      start:                fmtHHMM(startMin),
+      end:                  fmtHHMM(endMin),
+      slot_duration_minutes: slotDur,
     };
   }, [selectedBranchInfo, scheduleData]);
   const timeSlots = generateTimeSlots(grid);
@@ -2247,7 +2289,8 @@ export default function TherapistSchedulePage() {
 
         if (!res.ok) {
           const errData = await res.json().catch(() => ({}));
-          throw new Error(errData.detail || errData.message || 'Failed to reassign therapist');
+          const rawMsg = errData.detail ?? errData.message ?? errData;
+          throw new Error(typeof rawMsg === 'string' ? rawMsg : JSON.stringify(rawMsg || 'Failed to reassign therapist'));
         }
       } else {
         // Single session booking
@@ -2293,14 +2336,16 @@ export default function TherapistSchedulePage() {
 
         if (!res.ok) {
           const errData = await res.json().catch(() => ({}));
-          throw new Error(errData.detail || errData.message || 'Failed to reassign therapist');
+          const rawMsg = errData.detail ?? errData.message ?? errData;
+          throw new Error(typeof rawMsg === 'string' ? rawMsg : JSON.stringify(rawMsg || 'Failed to reassign therapist'));
         }
       }
 
       toast.success(`Booking reassigned to ${targetTherapist.name}`, { id: loadingToast });
       setScheduleRefreshKey(k => k + 1);
     } catch (err: any) {
-      toast.error(err.message || 'Failed to reassign therapist', { id: loadingToast });
+      toast.dismiss(loadingToast);
+      setReassignError(err?.message || 'Failed to reassign therapist');
     } finally {
       restoreScroll();
     }
@@ -2543,7 +2588,9 @@ export default function TherapistSchedulePage() {
         if (targetTherapist && validateBookingDropRef.current && handleDropBookingRef.current) {
           const val = validateBookingDropRef.current(targetTherapist, targetTime, bookingData);
           if (!val.isValid) {
-            toast.error(val.reason || 'Cannot move booking here');
+            if (val.reason !== 'Current slot') {
+              setReassignError(val.reason || 'Cannot move booking to this therapist');
+            }
           } else {
             handleDropBookingRef.current(targetTherapist, targetTime, bookingData);
           }
@@ -3126,7 +3173,8 @@ export default function TherapistSchedulePage() {
                               } else if (draggedBooking) {
                                 e.preventDefault();
                                 const val = validateBookingDrop(t, time, draggedBooking);
-                                e.dataTransfer.dropEffect = val.isValid ? 'move' : 'none';
+                                // Keep dropEffect='move' so onDrop fires and can show the alert explaining why it can't be changed
+                                e.dataTransfer.dropEffect = 'move';
                                 if (dragOverBookingSlot?.therapistId !== t.id || dragOverBookingSlot?.time !== time) {
                                   setDragOverBookingSlot({ therapistId: t.id, time, ...val });
                                 }
@@ -3151,7 +3199,9 @@ export default function TherapistSchedulePage() {
                                 e.stopPropagation();
                                 const val = validateBookingDrop(t, time, draggedBooking);
                                 if (!val.isValid) {
-                                  toast.error(val.reason || 'Cannot move booking here');
+                                  if (val.reason !== 'Current slot') {
+                                    setReassignError(val.reason || 'Cannot move booking to this therapist');
+                                  }
                                   setDragOverBookingSlot(null);
                                   setDraggedBooking(null);
                                   return;
@@ -3551,6 +3601,12 @@ export default function TherapistSchedulePage() {
           </button>
         </div>
       )}
+      {/* Drag-and-drop therapist reassignment error alert popup */}
+      <BookingErrorAlertModal
+        error={reassignError}
+        onClose={() => setReassignError(null)}
+        titleOverride="Cannot Change Therapist"
+      />
     </DashboardShell>
   );
 }

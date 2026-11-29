@@ -27,6 +27,7 @@ interface CompletedServiceRecord {
   price: number;
   currency: string;
   isCoTherapist?: boolean;
+  isSplitShare?: boolean;
 }
 
 interface TherapistSummary {
@@ -83,6 +84,74 @@ const fmtTime = (raw: string | null | undefined): string => {
     : d.toLocaleTimeString('en-US', { timeZone: TZ, hour: '2-digit', minute: '2-digit', hour12: true });
 };
 
+function isPackageBookingRecord(b: Booking): boolean {
+  const raw = (b.raw ?? {}) as Record<string, any>;
+  const sd = (raw.service_data ?? {}) as Record<string, any>;
+  const vd = (raw.voucher_data ?? {}) as Record<string, any>;
+  const svcs = Array.isArray(b.services) ? b.services : [];
+  const sessions = Array.isArray(b.sessions) ? b.sessions : [];
+
+  if (
+    raw.package_id ||
+    raw.package_name ||
+    raw.is_packaged_services ||
+    raw.is_package ||
+    sd.package_id ||
+    sd.package_name ||
+    sd.is_packaged_services ||
+    vd.is_package ||
+    vd.package_id ||
+    vd.package_name
+  ) {
+    return true;
+  }
+
+  if (
+    svcs.some(
+      (s: any) =>
+        Boolean(
+          s?.package_id ||
+            s?.package_name ||
+            s?.package_price ||
+            s?.is_packaged_services ||
+            s?.service_data?.package_id ||
+            s?.service_data?.is_packaged_services,
+        ),
+    )
+  ) {
+    return true;
+  }
+
+  if (
+    sessions.some(
+      (s: any) =>
+        Boolean(s?.package_id || s?.package_name || s?.is_packaged_services) ||
+        (Array.isArray(s?.services) &&
+          s.services.some((sv: any) => Boolean(sv?.package_id || sv?.package_name || sv?.is_packaged_services))),
+    )
+  ) {
+    return true;
+  }
+
+  if (String(b.service_name || '').toLowerCase().includes('package')) {
+    return true;
+  }
+
+  // Carrier zero-price pattern across multiple sessions/services (first holds package price, others 0)
+  if (sessions.length > 1) {
+    const prices = sessions.map((s: any) => num(s.total_amount ?? s.session_price ?? s.price));
+    if (prices.some((p) => p > 0) && prices.some((p) => p === 0)) return true;
+  }
+  if (svcs.length > 1) {
+    const prices = svcs.map((sv: any) =>
+      num(sv.total_price ?? sv.price ?? sv.base_price ?? sv.service_data?.price ?? sv.service_data?.base_price),
+    );
+    if (prices.some((p) => p > 0) && prices.some((p) => p === 0)) return true;
+  }
+
+  return false;
+}
+
 function extractCompletedRecords(bookings: Booking[]): CompletedServiceRecord[] {
   const out: CompletedServiceRecord[] = [];
 
@@ -97,7 +166,253 @@ function extractCompletedRecords(bookings: Booking[]): CompletedServiceRecord[] 
       String(raw.completed_at || b.appointment_end || b.appointment_start || raw.updated_at || b.created_at || '');
     const bookingTotal = num(b.total_amount || b.total_price || b.service_price);
 
+    // 0. Authoritative persisted completion ledger (preferred when available on completed bookings)
+    const persistedLedger = Array.isArray(raw.completed_therapist_services)
+      ? (raw.completed_therapist_services as Array<Record<string, any>>)
+      : [];
+    if (persistedLedger.length > 0) {
+      const uniqueThKeys = new Set(
+        persistedLedger.map((e) => String(e.therapist_id || e.therapist_name || '').toLowerCase()).filter(Boolean),
+      );
+      persistedLedger.forEach((entry, idx) => {
+        const thName = String(entry.therapist_name || b.therapist_name || 'Unassigned Therapist').trim();
+        const thKey = String(entry.therapist_id || thName).toLowerCase();
+        const compRaw = String(entry.completed_at || bookingCompletedAt);
+        const entrySvcs = Array.isArray(entry.services) ? entry.services : [];
+        const entryAddons = Array.isArray(entry.addons) ? entry.addons : [];
+        const extraMins = Number(entry.extra_minutes ?? 0) || 0;
+        const svcNames = entrySvcs
+          .map((sv: any) => String(sv?.name || '').trim())
+          .filter(Boolean)
+          .join(' + ');
+        const addonNames = entryAddons
+          .map((a: any) => String(a?.name || '').trim())
+          .filter(Boolean);
+        let label = entry.is_package && entry.package_name
+          ? (svcNames && svcNames.toLowerCase() !== String(entry.package_name).trim().toLowerCase()
+              ? `${String(entry.package_name).trim()} — ${svcNames}`
+              : String(entry.package_name).trim())
+          : (svcNames || b.service_name || 'Service');
+        if (addonNames.length > 0) {
+          label += ` (+ ${addonNames.join(', ')})`;
+        }
+        if (extraMins > 0) {
+          label += ` (+${extraMins}m extra)`;
+        }
+        out.push({
+          key: `${b.id}-ledger-${idx}`,
+          bookingId: b.id,
+          bookingNumber,
+          therapistKey: thKey,
+          therapistName: thName,
+          branchName,
+          serviceName: label,
+          completedAtRaw: compRaw,
+          completedDate: fmtDate(compRaw),
+          completedTime: fmtTime(compRaw),
+          price: num(entry.total_price),
+          currency: String(entry.currency || currency),
+          isSplitShare: uniqueThKeys.size > 1,
+        });
+      });
+      continue;
+    }
+
     const sessions = Array.isArray(b.sessions) && b.sessions.length > 0 ? b.sessions : [];
+
+    // For packaged service bookings: if completed by multiple therapists (across sessions
+    // and/or primary + secondary therapists), divide the package price equally among them.
+    if (isPackageBookingRecord(b)) {
+      const pkgDisplayName = String(
+        raw.package_name ||
+          raw.service_data?.package_name ||
+          (Array.isArray(b.services) && (b.services[0] as any)?.package_name) ||
+          b.service_name ||
+          'Package Service',
+      ).trim();
+
+      type PkgAssignment = {
+        key: string;
+        therapistKey: string;
+        therapistName: string;
+        serviceName: string;
+        completedAtRaw: string;
+        sessionIdx: number;
+        sessionServicePrice: number;
+      };
+      const assignments: PkgAssignment[] = [];
+
+      if (sessions.length > 0) {
+        sessions.forEach((sess: any, sIdx: number) => {
+          const thName =
+            extractTherapistName(sess.therapist_data, sess.therapist_name, sess.therapist) ||
+            b.therapist_name ||
+            'Unassigned Therapist';
+          const thKey = String(sess.therapist_id || sess.therapist_data?.id || b.therapist_id || thName).toLowerCase();
+          const completedRaw = String(
+            sess.completed_at || sess.end_time || sess.session_end || sess.start_time || bookingCompletedAt,
+          );
+          const sessSvcs: any[] = Array.isArray(sess.services) && sess.services.length > 0 ? sess.services : [];
+          const svcLabel =
+            sessSvcs.length > 0
+              ? sessSvcs
+                  .map((sv) => String(sv.service_data?.name || sv.service_name || sv.name || '').trim())
+                  .filter(Boolean)
+                  .join(' + ') || pkgDisplayName
+              : String(sess.service_data?.name || sess.service_name || pkgDisplayName).trim();
+          const sessSvcPrice = num(sess.services_price ?? sess.session_price ?? sess.price);
+          const displaySvcName = svcLabel !== pkgDisplayName ? `${pkgDisplayName} — ${svcLabel}` : pkgDisplayName;
+
+          const seenInSess = new Set<string>([thKey]);
+          assignments.push({
+            key: `${b.id}-pkg-s${sIdx}`,
+            therapistKey: thKey,
+            therapistName: thName,
+            serviceName: displaySvcName,
+            completedAtRaw: completedRaw,
+            sessionIdx: sIdx,
+            sessionServicePrice: sessSvcPrice,
+          });
+
+          const secThName = extractTherapistName(
+            sess.secondary_therapist_data,
+            sess.secondary_therapist_name,
+            sess.secondary_therapist,
+          );
+          if (secThName && secThName !== '—') {
+            const secKey = String(
+              sess.secondary_therapist_id || sess.secondary_therapist_data?.id || secThName,
+            ).toLowerCase();
+            if (!seenInSess.has(secKey)) {
+              seenInSess.add(secKey);
+              assignments.push({
+                key: `${b.id}-pkg-s${sIdx}-sec`,
+                therapistKey: secKey,
+                therapistName: secThName,
+                serviceName: displaySvcName,
+                completedAtRaw: completedRaw,
+                sessionIdx: sIdx,
+                sessionServicePrice: sessSvcPrice,
+              });
+            }
+          }
+
+          const terThName = extractTherapistName(
+            sess.tertiary_therapist_data,
+            sess.tertiary_therapist_name,
+            sess.tertiary_therapist,
+          );
+          if (terThName && terThName !== '—') {
+            const terKey = String(
+              sess.tertiary_therapist_id || sess.tertiary_therapist_data?.id || terThName,
+            ).toLowerCase();
+            if (!seenInSess.has(terKey)) {
+              seenInSess.add(terKey);
+              assignments.push({
+                key: `${b.id}-pkg-s${sIdx}-ter`,
+                therapistKey: terKey,
+                therapistName: terThName,
+                serviceName: displaySvcName,
+                completedAtRaw: completedRaw,
+                sessionIdx: sIdx,
+                sessionServicePrice: sessSvcPrice,
+              });
+            }
+          }
+        });
+      }
+
+      // Also include booking-level primary/secondary/tertiary therapist when sessions didn't populate them
+      if (assignments.length === 0) {
+        const thName = b.therapist_name && b.therapist_name !== '—' ? b.therapist_name : 'Unassigned Therapist';
+        const thKey = String(b.therapist_id || thName).toLowerCase();
+        assignments.push({
+          key: `${b.id}-pkg-main`,
+          therapistKey: thKey,
+          therapistName: thName,
+          serviceName: pkgDisplayName,
+          completedAtRaw: bookingCompletedAt,
+          sessionIdx: 0,
+          sessionServicePrice: bookingTotal,
+        });
+      }
+      if (b.secondary_therapist_name && b.secondary_therapist_name !== '—') {
+        const secKey = String(b.secondary_therapist_id || b.secondary_therapist_name).toLowerCase();
+        if (!assignments.some((a) => a.therapistKey === secKey)) {
+          assignments.push({
+            key: `${b.id}-pkg-sec`,
+            therapistKey: secKey,
+            therapistName: b.secondary_therapist_name,
+            serviceName: pkgDisplayName,
+            completedAtRaw: bookingCompletedAt,
+            sessionIdx: 0,
+            sessionServicePrice: bookingTotal,
+          });
+        }
+      }
+      const rawTerName = extractTherapistName(raw.tertiary_therapist_data, raw.tertiary_therapist_name, raw.tertiary_therapist);
+      if (rawTerName && rawTerName !== '—') {
+        const terKey = String(raw.tertiary_therapist_id || raw.tertiary_therapist_data?.id || rawTerName).toLowerCase();
+        if (!assignments.some((a) => a.therapistKey === terKey)) {
+          assignments.push({
+            key: `${b.id}-pkg-ter`,
+            therapistKey: terKey,
+            therapistName: rawTerName,
+            serviceName: pkgDisplayName,
+            completedAtRaw: bookingCompletedAt,
+            sessionIdx: 0,
+            sessionServicePrice: bookingTotal,
+          });
+        }
+      }
+
+      // 1. Service-wise division when multiple sessions ALL have positive service prices (not carrier-zero pattern)
+      const sessionPriceMap = new Map<number, { price: number; count: number }>();
+      for (const a of assignments) {
+        const cur = sessionPriceMap.get(a.sessionIdx) ?? { price: a.sessionServicePrice, count: 0 };
+        cur.count += 1;
+        sessionPriceMap.set(a.sessionIdx, cur);
+      }
+      const canDivideServiceWise =
+        sessionPriceMap.size > 1 &&
+        Array.from(sessionPriceMap.values()).every((v) => v.price > 0);
+      const sumSessionPrices = Array.from(sessionPriceMap.values()).reduce((s, v) => s + v.price, 0);
+
+      // 2. Otherwise divide total package price equally among all unique therapists involved
+      const rowsPerTherapist = new Map<string, number>();
+      for (const a of assignments) {
+        rowsPerTherapist.set(a.therapistKey, (rowsPerTherapist.get(a.therapistKey) ?? 0) + 1);
+      }
+      const uniqueTherapistCount = Math.max(1, rowsPerTherapist.size);
+      const equalTherapistShare = bookingTotal / uniqueTherapistCount;
+
+      for (const a of assignments) {
+        let priceShare: number;
+        if (canDivideServiceWise && sumSessionPrices > 0) {
+          const sInfo = sessionPriceMap.get(a.sessionIdx)!;
+          priceShare = (bookingTotal * (sInfo.price / sumSessionPrices)) / Math.max(1, sInfo.count);
+        } else {
+          const countForTh = rowsPerTherapist.get(a.therapistKey) ?? 1;
+          priceShare = equalTherapistShare / countForTh;
+        }
+        out.push({
+          key: a.key,
+          bookingId: b.id,
+          bookingNumber,
+          therapistKey: a.therapistKey,
+          therapistName: a.therapistName,
+          branchName,
+          serviceName: a.serviceName,
+          completedAtRaw: a.completedAtRaw,
+          completedDate: fmtDate(a.completedAtRaw),
+          completedTime: fmtTime(a.completedAtRaw),
+          price: priceShare,
+          currency,
+          isSplitShare: uniqueTherapistCount > 1,
+        });
+      }
+      continue;
+    }
 
     if (sessions.length > 0) {
       const sessFallbackShare = bookingTotal / sessions.length;
@@ -384,7 +699,7 @@ export function EmployeesReportTab() {
     let revenue = 0;
     for (const r of filteredRecords) {
       uniqueBookings.add(r.bookingId);
-      if (!r.isCoTherapist) revenue += r.price;
+      if (!r.isCoTherapist || r.isSplitShare) revenue += r.price;
     }
     return {
       therapists: therapistSummaries.length,

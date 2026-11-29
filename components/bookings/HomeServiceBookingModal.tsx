@@ -24,6 +24,7 @@
 
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { DiscountControl } from '@/components/bookings/DiscountControl';
+import { BookingErrorAlertModal, formatBookingErrorMessage } from '@/components/bookings/BookingErrorAlertModal';
 import { validateDiscountInput } from '@/lib/discount';
 import {
   CalendarDays, CheckCircle2, Clock, AlertCircle, X,
@@ -613,6 +614,8 @@ export function HomeServiceAddSessionModal({
   const [serviceIds, setServiceIds] = useState<string[]>([]);
   const [serviceSearch, setServiceSearch] = useState('');
   const [services, setServices] = useState<ApiService[]>([]);
+  // Unfiltered therapist service IDs (so package components offered by the therapist aren't falsely rejected when filtered by is_home_service_eligible)
+  const [therapistAllServiceIds, setTherapistAllServiceIds] = useState<Set<string>>(new Set());
   // Package support: component lists of selected packages, and "split package" state
   const [packageDetails, setPackageDetails] = useState<Record<string, ApiService>>({});
   const [extraServices, setExtraServices] = useState<Record<string, ApiService>>({});
@@ -669,7 +672,11 @@ export function HomeServiceAddSessionModal({
     authedFetch(endpoint, { headers: authHeader ? { Authorization: authHeader } : undefined })
       .then(r => r.json())
       .then(d => {
-        let list: ApiService[] = Array.isArray(d) ? d : (d.data ?? d.results ?? []);
+        const rawList: ApiService[] = Array.isArray(d) ? d : (d.data ?? d.results ?? []);
+        if (isFirstSession) {
+          setTherapistAllServiceIds(new Set(rawList.map(sv => String(sv.id))));
+        }
+        let list = rawList;
         if (homeService) {
           list = list.filter((sv: ApiService) => {
             const raw = sv as Record<string, unknown>;
@@ -680,7 +687,10 @@ export function HomeServiceAddSessionModal({
         }
         setServices(list);
       })
-      .catch(() => setServices([]))
+      .catch(() => {
+        setServices([]);
+        if (isFirstSession) setTherapistAllServiceIds(new Set());
+      })
       .finally(() => setServicesLoading(false));
   }, [isFirstSession, defaultTherapistId, branchId, authHeader, homeService]);
 
@@ -892,16 +902,32 @@ export function HomeServiceAddSessionModal({
   const noAddons = Boolean(splitPkg);
   const selectedSvcAddons = noAddons ? [] : visibleServiceAddons.filter(a => addonIds.includes(a.id));
   const selectedArrAddons = noAddons ? [] : arrangementAddons.filter(a => arrangementAddonIds.includes(a.id));
+  // Automatically include package included_addons (with price 0 and full duration) on the first session of a package
+  const selectedPkgAddons: ApiAddOn[] = useMemo(() => {
+    const pkg = splitPkg ?? (isPackagedService ? primaryService : null);
+    if (!pkg) return [];
+    // For multi-session packages, attach included add-ons only on the first session of the package
+    const alreadyUsedCount = (usedPackageComponents?.[pkg.id] ?? []).length;
+    if (alreadyUsedCount > 0) return [];
+    const list = packageDetails[pkg.id]?.included_addons ?? pkg.included_addons ?? [];
+    return list.map((a) => ({
+      ...a,
+      price: 0,
+      duration_minutes: Number(a.duration_minutes ?? (a as any).addon_duration ?? (a as any).duration ?? 0) || 0,
+    }));
+  }, [splitPkg, isPackagedService, primaryService, usedPackageComponents, packageDetails]);
   const allSelectedAddons = useMemo(() => {
     const seen = new Set<string>();
-    return [...selectedArrAddons, ...selectedSvcAddons].filter(a => {
+    return [...selectedPkgAddons, ...selectedArrAddons, ...selectedSvcAddons].filter(a => {
       const k = String(a.id);
       if (seen.has(k)) return false;
       seen.add(k);
       return true;
     });
-  }, [selectedArrAddons, selectedSvcAddons]);
-  const addonTotal = allSelectedAddons.reduce((s, a) => s + homeAddonPriceOf(a, homeService), 0);
+  }, [selectedPkgAddons, selectedArrAddons, selectedSvcAddons]);
+  const addonTotal = (splitPkg || isPackagedService)
+    ? 0
+    : allSelectedAddons.reduce((s, a) => s + homeAddonPriceOf(a, homeService), 0);
   const addonDuration = allSelectedAddons.reduce((s, a) => s + (a.duration_minutes ?? 0), 0);
 
   // ── Per-service extra time (home service: each selected service has its own extra time section) ──
@@ -1251,7 +1277,11 @@ export function HomeServiceAddSessionModal({
   };
 
   const usedIds = (pkgId: string) => new Set(usedPackageComponents?.[pkgId] ?? []);
-  const therapistOffers = (id: string) => !isFirstSession || services.some(sv => String(sv.id) === String(id));
+  const therapistOffers = (id: string) =>
+    !isFirstSession ||
+    therapistAllServiceIds.has(String(id)) ||
+    services.some(sv => String(sv.id) === String(id)) ||
+    Boolean(splitPkg && therapistAllServiceIds.has(String(splitPkg.id)));
 
   /** Why a package service cannot be ticked in this session (null = selectable) */
   const componentDisabledReason = (c: IncludedService): string | null => {
@@ -1342,15 +1372,18 @@ export function HomeServiceAddSessionModal({
     pendingStartedRef.current = true;
     (async () => {
       let comps: IncludedService[] = [];
+      let incAddons: ApiAddOn[] = [];
       try {
         const r = await authedFetch(`/api/v1/services/${pendingPackage.id}/`, {
           headers: authHeader ? { Authorization: authHeader } : undefined,
         });
         const d = await r.json();
-        comps = ((d?.data ?? d) as ApiService)?.included_services ?? [];
+        const detail = (d?.data ?? d) as ApiService;
+        comps = detail?.included_services ?? [];
+        incAddons = detail?.included_addons ?? [];
       } catch { /* handled below */ }
       if (comps.length === 0) return;
-      await startSplit({ id: pendingPackage.id, name: pendingPackage.name, base_price: pendingPackage.price } as ApiService, comps);
+      await startSplit({ id: pendingPackage.id, name: pendingPackage.name, base_price: pendingPackage.price, included_addons: incAddons } as ApiService, comps);
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingPackage]);
@@ -1361,7 +1394,7 @@ export function HomeServiceAddSessionModal({
 
     const selectedAddonsWithPrice: ApiAddOn[] = allSelectedAddons.map(a => ({
       ...a,
-      price: homeAddonPriceOf(a, homeService),
+      price: (splitPkg || isPackagedService) ? 0 : homeAddonPriceOf(a, homeService),
     }));
 
     const newSession: HomeServiceSavedSession = {
@@ -1509,7 +1542,7 @@ export function HomeServiceAddSessionModal({
                 {/* Selected Services Chips with inline Extra Time */}
                 {selectedServices.map(sv => {
                   const priceVal = homeService ? homePriceOf(sv) : (parseFloat(String(sv.arrangement_price ?? sv.base_price ?? '0')) || 0);
-                  const extraCfg = (!packageGate && homeService) ? perServiceExtraConfig.find(c => c.id === sv.id) : null;
+                  const extraCfg = (!packageGate && !isPackagedService && !splitPkg && homeService) ? perServiceExtraConfig.find(c => c.id === sv.id) : null;
                   const chosenMins = extraCfg ? (extraMinutesByService[extraCfg.id] ?? 0) : 0;
                   const extraOptions = extraCfg ? [0, extraCfg.unit, extraCfg.unit * 2] : [];
 
@@ -1717,7 +1750,7 @@ export function HomeServiceAddSessionModal({
               </div>
 
               {/* Extra Time — Branch service single extra-time selector for primary service (for home service, extra time is placed under each service card above) */}
-              {!packageGate && !homeService && hasExtraTime && (
+              {!packageGate && !isPackagedService && !splitPkg && !homeService && hasExtraTime && (
                 <div>
                   <div className="flex items-center gap-2 mb-2">
                     <Timer className="h-3.5 w-3.5 text-muted-foreground" />
@@ -2079,8 +2112,8 @@ export function HomeServiceAddSessionModal({
                 );
               })()}
 
-              {/* Add-on Services (only shown when distinct from Room Add-ons, or when no Room Add-ons are shown) */}
-              {(!isPackagedService || visibleServiceAddons.length > 0) && (!showRoomAddonsSection || visibleServiceAddons.length > 0) && (
+              {/* Add-on Services (hidden for packaged services, matching therapist schedule modal) */}
+              {!isPackagedService && !splitPkg && (!showRoomAddonsSection || visibleServiceAddons.length > 0) && (
                 <div>
                   <div className="flex items-center gap-2 mb-2">
                     <Package className="h-3.5 w-3.5 text-muted-foreground" />
@@ -4052,6 +4085,11 @@ export function HomeServiceBookingModal({
                         onDiscountChange={setDiscount}
                         discountRequestedBy={discountRequestedBy}
                         onDiscountRequestedByChange={setDiscountRequestedBy}
+                        hideItemBreakdown={sessions.some((sess) =>
+                          sess.services.some((s) =>
+                            Boolean(s.package_id || s.package_name || s.is_packaged_services || String(s.category ?? '').toLowerCase().includes('package'))
+                          )
+                        )}
                         previewItems={sessions.flatMap((sess) => [
                           ...sess.services.map((s) => ({
                             label: s.name,
@@ -4084,7 +4122,7 @@ export function HomeServiceBookingModal({
                 {submitError && (
                   <div className="flex items-center gap-2 rounded-xl bg-red-500/10 border border-red-500/30 px-3 py-2 text-xs font-semibold text-red-600 dark:text-red-400">
                     <AlertCircle className="h-4 w-4 shrink-0" />
-                    <span>{submitError}</span>
+                    <span>{formatBookingErrorMessage(submitError).message}</span>
                   </div>
                 )}
               </div>
@@ -4220,6 +4258,12 @@ export function HomeServiceBookingModal({
           onCreated={handleCustomerCreated}
         />
       )}
+
+      {/* Formatted Error Alert Popup */}
+      <BookingErrorAlertModal
+        error={submitError}
+        onClose={() => setSubmitError(null)}
+      />
     </>
   );
 }

@@ -165,6 +165,7 @@ export function BookingCancellationModal({
   const isDiscounted = (Number(discountAmount) || 0) > 0;
   // Form states
   const [reason, setReason] = useState('');
+  const [discountedAck, setDiscountedAck] = useState(false);
   const [requestRefund, setRequestRefund] = useState(!isDiscounted); // Disabled for discounted bookings
   const effectiveRequestRefund = requestRefund && !isDiscounted;
   const [selectedProvider, setSelectedProvider] = useState<RefundProviderOption | null>(null);
@@ -184,8 +185,9 @@ export function BookingCancellationModal({
   const fmt = (n: number) => n.toFixed(3);
   const isPartialRefund = customAmountEnabled && refundAmount < totalAmount;
 
-  // Validation rules: cancellation reason is required
-  const isFormValid = Boolean(reason.trim());
+  // Validation rules: cancellation reason is required; discounted bookings require acknowledging non-refundable warning first
+  const requiresDiscountAck = isDiscounted && isPaymentSuccess && !isGiftVoucherBooking;
+  const isFormValid = Boolean(reason.trim()) && (!requiresDiscountAck || discountedAck);
 
   const isConfirmDisabled = submitting || !isFormValid;
 
@@ -442,15 +444,28 @@ export function BookingCancellationModal({
               />
             </div>
 
-            {/* 2. Refund Status: Non-refundable for discounted bookings, otherwise locked refund request */}
+            {/* 2. Refund Status: Non-refundable warning + explicit acknowledgement for discounted bookings */}
             {isPaymentSuccess && !isGiftVoucherBooking && isDiscounted && (
-              <div className="flex items-start gap-3 rounded-2xl border border-amber-300 dark:border-amber-700/60 bg-amber-50 dark:bg-amber-950/30 px-4 py-3">
-                <AlertCircle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                <div className="text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
-                  <span className="font-bold">Discounted Booking — Non-Refundable: </span>
-                  A discount of <span className="font-mono font-bold">{fmt(Number(discountAmount) || 0)} {currency}</span> was applied to this booking.
-                  Cancellation is permitted, but <span className="font-bold">no refund</span> will be issued.
+              <div className="space-y-2.5 rounded-2xl border border-amber-400/70 dark:border-amber-700/60 bg-amber-50 dark:bg-amber-950/30 px-4 py-3.5">
+                <div className="flex items-start gap-3">
+                  <AlertCircle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <div className="text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+                    <span className="font-bold">Warning — Discounted Booking (Non-Refundable): </span>
+                    A discount of <span className="font-mono font-bold">{fmt(Number(discountAmount) || 0)} {currency}</span> was applied to this booking.
+                    Even if you cancel this booking, <span className="font-bold">no refund will be initiated</span>. The booking will be cancelled without refund and removed from the timeslot.
+                  </div>
                 </div>
+                <label className="flex items-start gap-2.5 pt-2 border-t border-amber-300/60 dark:border-amber-700/50 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={discountedAck}
+                    onChange={(e) => setDiscountedAck(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-amber-500 text-amber-600 focus:ring-amber-500 cursor-pointer"
+                  />
+                  <span className="text-[11px] font-semibold text-amber-950 dark:text-amber-100 leading-snug">
+                    I understand this discounted booking will be cancelled without a refund and removed from the schedule.
+                  </span>
+                </label>
               </div>
             )}
 

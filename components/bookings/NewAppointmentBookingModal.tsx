@@ -24,6 +24,7 @@
 
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { DiscountControl } from '@/components/bookings/DiscountControl';
+import { BookingErrorAlertModal, formatBookingErrorMessage } from '@/components/bookings/BookingErrorAlertModal';
 import { validateDiscountInput } from '@/lib/discount';
 import {
   CalendarDays, CheckCircle2, Clock, AlertCircle, X,
@@ -885,7 +886,7 @@ export function AddSessionSubModal({
       return true;
     });
   }, [selectedPkgAddons, selectedArrAddons, selectedSvcAddons]);
-  const addonTotal = splitPkg
+  const addonTotal = (splitPkg || isPackagedService)
     ? 0
     : allSelectedAddons.reduce((s, a) => s + homeAddonPriceOf(a, homeService), 0);
   const addonDuration = allSelectedAddons.reduce((s, a) => s + (a.duration_minutes ?? 0), 0);
@@ -1339,7 +1340,7 @@ export function AddSessionSubModal({
 
     const selectedAddonsWithPrice: ApiAddOn[] = allSelectedAddons.map(a => ({
       ...a,
-      price: splitPkg ? 0 : homeAddonPriceOf(a, homeService),
+      price: (splitPkg || isPackagedService) ? 0 : homeAddonPriceOf(a, homeService),
     }));
 
     const newSession: SavedSession = {
@@ -3439,6 +3440,11 @@ export function NewAppointmentBookingModal({
                         onDiscountChange={setDiscount}
                         discountRequestedBy={discountRequestedBy}
                         onDiscountRequestedByChange={setDiscountRequestedBy}
+                        hideItemBreakdown={sessions.some((sess) =>
+                          sess.services.some((s) =>
+                            Boolean(s.package_id || s.package_name || s.is_packaged_services || String(s.category ?? '').toLowerCase().includes('package'))
+                          )
+                        )}
                         previewItems={sessions.flatMap((sess) => [
                           ...sess.services.map((s) => ({
                             label: s.name,
@@ -3471,7 +3477,7 @@ export function NewAppointmentBookingModal({
                 {submitError && (
                   <div className="flex items-center gap-2 rounded-xl bg-red-500/10 border border-red-500/30 px-3 py-2 text-xs font-semibold text-red-600 dark:text-red-400">
                     <AlertCircle className="h-4 w-4 shrink-0" />
-                    <span>{submitError}</span>
+                    <span>{formatBookingErrorMessage(submitError).message}</span>
                   </div>
                 )}
               </div>
@@ -3608,6 +3614,12 @@ export function NewAppointmentBookingModal({
           onCreated={handleCustomerCreated}
         />
       )}
+
+      {/* Formatted Error Alert Popup */}
+      <BookingErrorAlertModal
+        error={submitError}
+        onClose={() => setSubmitError(null)}
+      />
     </>
   );
 }

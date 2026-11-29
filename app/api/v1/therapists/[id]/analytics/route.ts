@@ -58,10 +58,67 @@ export async function GET(
       else if (Array.isArray(bookingsRes?.data)) bookingsList = bookingsRes.data;
     }
 
-    // Filter to this therapist
+    // Helper: compute this therapist's divided share for packaged / multi-therapist bookings
+    const idLower = id.toLowerCase();
+    const therapistBookingShare = (b: any): number => {
+      const total = parseFloat(b?.total_amount) || 0;
+      if (total <= 0) return 0;
+      // Prefer authoritative persisted completion ledger when available
+      if (Array.isArray(b?.completed_therapist_services) && b.completed_therapist_services.length > 0) {
+        const matched = b.completed_therapist_services
+          .filter((e: any) => String(e?.therapist_id ?? '').trim().toLowerCase() === idLower)
+          .reduce((sum: number, e: any) => sum + (parseFloat(String(e?.total_price ?? 0)) || 0), 0);
+        return Number(matched.toFixed(3));
+      }
+      const sessions: any[] = Array.isArray(b?.sessions) ? b.sessions : [];
+      const allUniqueTids: string[] = [];
+      const addUnique = (v: unknown): string | null => {
+        const s = String(v ?? '').trim().toLowerCase();
+        if (!s || s === 'null' || s === 'undefined') return null;
+        if (!allUniqueTids.includes(s)) allUniqueTids.push(s);
+        return s;
+      };
+      const sessionGroups: Array<{ tids: string[]; price: number }> = [];
+      for (const sess of sessions) {
+        const tids: string[] = [];
+        for (const k of ['therapist_id', 'secondary_therapist_id', 'tertiary_therapist_id']) {
+          const dataKey = k.replace('_id', '_data');
+          const norm = addUnique(sess?.[k] ?? sess?.[dataKey]?.id);
+          if (norm && !tids.includes(norm)) tids.push(norm);
+        }
+        const sp = parseFloat(String(sess?.services_price ?? sess?.session_price ?? '0')) || 0;
+        if (tids.length > 0) sessionGroups.push({ tids, price: sp });
+      }
+      addUnique(b?.therapist_id ?? b?.therapist_data?.id);
+      addUnique(b?.secondary_therapist_id ?? b?.secondary_therapist_data?.id);
+      addUnique(b?.tertiary_therapist_id ?? b?.tertiary_therapist_data?.id);
+
+      if (allUniqueTids.length <= 1) return total;
+      if (sessionGroups.length > 1 && sessionGroups.every((g) => g.price > 0)) {
+        const sumP = sessionGroups.reduce((s, g) => s + g.price, 0);
+        if (sumP > 0) {
+          let share = 0;
+          for (const g of sessionGroups) {
+            if (g.tids.includes(idLower)) {
+              share += (total * (g.price / sumP)) / g.tids.length;
+            }
+          }
+          if (share > 0) return Number(share.toFixed(3));
+        }
+      }
+      return allUniqueTids.includes(idLower) ? Number((total / allUniqueTids.length).toFixed(3)) : 0;
+    };
+
+    // Filter to this therapist (primary, secondary, tertiary, or session therapist)
     const therapistBookings = bookingsList.filter((b) => {
-      const bThId = String(b?.therapist_id ?? b?.therapist_data?.id ?? '');
-      return !bThId || bThId.toLowerCase() === id.toLowerCase();
+      const bThId = String(b?.therapist_id ?? b?.therapist_data?.id ?? '').toLowerCase();
+      const bSecId = String(b?.secondary_therapist_id ?? b?.secondary_therapist_data?.id ?? '').toLowerCase();
+      const bTerId = String(b?.tertiary_therapist_id ?? b?.tertiary_therapist_data?.id ?? '').toLowerCase();
+      const inSessions = Array.isArray(b?.sessions) && b.sessions.some((s: any) =>
+        [s?.therapist_id, s?.therapist_data?.id, s?.secondary_therapist_id, s?.secondary_therapist_data?.id, s?.tertiary_therapist_id, s?.tertiary_therapist_data?.id]
+          .some((v) => String(v ?? '').toLowerCase() === idLower)
+      );
+      return !bThId || bThId === idLower || bSecId === idLower || bTerId === idLower || inSessions;
     });
 
     const now = new Date();
@@ -85,13 +142,13 @@ export async function GET(
     const noShowRate = totalBookings > 0 ? Number(((noShowCount / totalBookings) * 100).toFixed(1)) : 0;
     const reliabilityScore = Math.max(0, Number((100 - (cancellationRate + noShowRate)).toFixed(1)));
 
-    // Financial sums
+    // Financial sums (using therapist's divided share)
     const grossSales = therapistBookings
       .filter((b) => String(b?.status).toLowerCase() !== 'cancelled')
-      .reduce((sum, b) => sum + (parseFloat(b?.total_amount) || 0), 0);
+      .reduce((sum, b) => sum + therapistBookingShare(b), 0);
 
     const completedSales = completedB
-      .reduce((sum, b) => sum + (parseFloat(b?.total_amount) || 0), 0);
+      .reduce((sum, b) => sum + therapistBookingShare(b), 0);
 
     const discountTotal = therapistBookings
       .filter((b) => String(b?.status).toLowerCase() !== 'cancelled')
@@ -107,7 +164,7 @@ export async function GET(
 
     const pendingRev = therapistBookings
       .filter((b) => String(b?.status).toLowerCase() !== 'cancelled' && ['pending', 'not_initiated', 'partial'].includes(String(b?.payment_status).toLowerCase()))
-      .reduce((sum, b) => sum + (parseFloat(b?.total_amount) || 0), 0);
+      .reduce((sum, b) => sum + therapistBookingShare(b), 0);
 
     const avgBookingVal = completedCount > 0
       ? Number((completedSales / completedCount).toFixed(3))
@@ -123,7 +180,7 @@ export async function GET(
         monthMap[mKey].count += 1;
         if (String(b?.status).toLowerCase() === 'completed') {
           monthMap[mKey].completed += 1;
-          monthMap[mKey].revenue += parseFloat(b?.total_amount) || 0;
+          monthMap[mKey].revenue += therapistBookingShare(b);
         }
       }
     }
@@ -191,7 +248,7 @@ export async function GET(
       if (isNotCancelled) {
         servicesMap[sKey].count += 1;
         servicesMap[sKey].minutes += (Number(b?.duration_minutes) || 0) + (Number(b?.extra_minutes) || 0);
-        servicesMap[sKey].revenue += parseFloat(b?.total_amount) || 0;
+        servicesMap[sKey].revenue += therapistBookingShare(b);
       }
 
       // Branch
@@ -203,7 +260,7 @@ export async function GET(
       }
       if (isNotCancelled) {
         branchesMap[brKey].count += 1;
-        branchesMap[brKey].revenue += parseFloat(b?.total_amount) || 0;
+        branchesMap[brKey].revenue += therapistBookingShare(b);
       }
 
       // Time & Day
@@ -212,7 +269,7 @@ export async function GET(
         const dayName = apptDt.toLocaleDateString('en-US', { weekday: 'long' });
         if (!daysMap[dayName]) daysMap[dayName] = { count: 0, revenue: 0 };
         daysMap[dayName].count += 1;
-        daysMap[dayName].revenue += parseFloat(b?.total_amount) || 0;
+        daysMap[dayName].revenue += therapistBookingShare(b);
 
         const hr = apptDt.getHours();
         if (hr < 12) timeSlotsMap['Morning (Before 12:00)'] += 1;
@@ -300,7 +357,7 @@ export async function GET(
       appointment_start: b.appointment_start || null,
       duration_minutes: Number(b.duration_minutes) || 0,
       extra_minutes: Number(b.extra_minutes) || 0,
-      total_amount: parseFloat(b.total_amount) || 0,
+      total_amount: therapistBookingShare(b),
       status: String(b.status || 'requested'),
       payment_status: String(b.payment_status || 'pending'),
       booking_type: b.booking_type || null,

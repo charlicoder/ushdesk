@@ -234,16 +234,49 @@ export default function BookingReportsPage() {
     }));
   }, [bookings]);
 
-  // ── Top therapists table ────────────────────────────────────────────────────
+  // ── Top therapists table (split package/multi-therapist bookings across involved therapists) ──
   const topTherapists = useMemo(() => {
     const map = new Map<string, { count: number; revenue: number }>();
     bookings.forEach((b) => {
-      const cur = map.get(b.therapist_name) ?? { count: 0, revenue: 0 };
-      map.set(b.therapist_name, { count: cur.count + 1, revenue: cur.revenue + b.total_amount });
+      const raw = (b as any).raw ?? b;
+      const ledger: any[] = Array.isArray(raw?.completed_therapist_services) ? raw.completed_therapist_services : [];
+      if (ledger.length > 0) {
+        const byTh = new Map<string, number>();
+        for (const entry of ledger) {
+          const thName = String(entry?.therapist_name || b.therapist_name || 'Unassigned').trim();
+          byTh.set(thName, (byTh.get(thName) ?? 0) + (parseFloat(String(entry?.total_price ?? 0)) || 0));
+        }
+        for (const [thName, rev] of Array.from(byTh.entries())) {
+          const cur = map.get(thName) ?? { count: 0, revenue: 0 };
+          map.set(thName, { count: cur.count + 1, revenue: cur.revenue + rev });
+        }
+        return;
+      }
+      const sessions: any[] = Array.isArray(raw?.sessions) ? raw.sessions : [];
+      const names: string[] = [];
+      const addName = (n?: string | null) => {
+        const clean = String(n ?? '').trim();
+        if (clean && clean !== '—' && !names.includes(clean)) names.push(clean);
+      };
+      for (const s of sessions) {
+        addName(s?.therapist_data?.name ?? s?.therapist_name);
+        addName(s?.secondary_therapist_data?.name ?? s?.secondary_therapist_name);
+        addName(s?.tertiary_therapist_data?.name ?? s?.tertiary_therapist_name);
+      }
+      addName(b.therapist_name);
+      addName((b as any).secondary_therapist_name ?? raw?.secondary_therapist_data?.name);
+      addName(raw?.tertiary_therapist_data?.name);
+
+      const involved = names.length > 0 ? names : [b.therapist_name || 'Unassigned'];
+      const share = b.total_amount / involved.length;
+      for (const thName of involved) {
+        const cur = map.get(thName) ?? { count: 0, revenue: 0 };
+        map.set(thName, { count: cur.count + 1, revenue: cur.revenue + share });
+      }
     });
     return Array.from(map.entries())
       .sort((a, b) => b[1].count - a[1].count)
-      .map(([label, v]) => ({ label, count: v.count, revenue: v.revenue, currency }));
+      .map(([label, v]) => ({ label, count: v.count, revenue: Math.round(v.revenue * 1000) / 1000, currency }));
   }, [bookings, currency]);
 
   // ── Top services table ──────────────────────────────────────────────────────

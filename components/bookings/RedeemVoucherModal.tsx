@@ -21,6 +21,7 @@ import {
   MapPin, Check, Printer, AlertTriangle,
 } from 'lucide-react';
 import { BookingReceiptModal } from './BookingReceiptModal';
+import { BookingErrorAlertModal, formatBookingErrorMessage } from './BookingErrorAlertModal';
 import { cn } from '@/lib/utils';
 import { authedFetch } from '@/lib/authedFetch';
 import {
@@ -180,6 +181,9 @@ export interface VoucherSession {
   secondaryTherapistId?: string;
   secondaryTherapistName?: string;
   secondaryTherapistAvatar?: string;
+  tertiaryTherapistId?: string;
+  tertiaryTherapistName?: string;
+  tertiaryTherapistAvatar?: string;
   arrangementId: string;
   arrangementName: string;
   arrangementType: string;
@@ -611,7 +615,8 @@ function mapAddons(raw: unknown): ApiAddOn[] {
   return (Array.isArray(raw) ? raw : []).map((a: AnyRecord, i: number) => ({
     id: String(a.id ?? a.addon_id ?? `addon-${i}`),
     name: String(a.name ?? a.addon_name ?? 'Add-on'),
-    price: a.price ?? 0,
+    // Always use original pre-discount price so booking creation applies the voucher discount ONCE (no double-discounting).
+    price: a.original_price ?? a.price ?? 0,
     duration_minutes: Number(a.duration_minutes ?? a.duration ?? 0) || 0,
   }));
 }
@@ -646,7 +651,12 @@ function getVoucherServices(voucher: AnyRecord): GiftedService[] {
     id: String(e.service_id ?? e.service_data?.id ?? `svc-${i}`),
     name: firstTruthy(e.service_data?.name, e.service_data?.service_name, 'Spa Service'),
     duration: parseInt(String(e.service_data?.duration_minutes ?? 0), 10) || 0,
+    // Always use original pre-discount price; the voucher discount is sent separately via bookingPayload.discount
+    // so the backend applies proportional discount ONCE without double-discounting.
     price:
+      e.original_base_price ??
+      e.original_price ??
+      e.service_data?.original_price ??
       e.service_data?.base_price ??
       e.service_data?.price ??
       e.service_data?.current_price ??
@@ -658,7 +668,14 @@ function getVoucherServices(voucher: AnyRecord): GiftedService[] {
     addons: mapAddons(e.addons),
     extra: {
       minutes: Number(e.extra_time) > 0 ? Number(e.extra_time) : 0,
-      price: parseFloat(String(e.price_for_extra_time ?? 0)) || 0,
+      price:
+        parseFloat(
+          String(
+            e.original_price_for_extra_time ??
+              e.price_for_extra_time ??
+              0
+          )
+        ) || 0,
     },
   }));
 }
@@ -1006,13 +1023,22 @@ function ServiceSessionBlock({
     return arrType === 'couple_room' || arrType === 'double_room' || arrType.includes('couple') || arrType.includes('double');
   }, [selectedArrangement]);
 
-  // Price / duration of this service's session
+  // Price / duration of this service's session (prefer voucher's recorded/discounted price when present)
   const extra = skipExtra ? { minutes: 0, price: 0 } : gifted.extra;
   const arrPrice =
     selectedArrangement?.arrangement_price != null ? parseFloat(String(selectedArrangement.arrangement_price)) || 0 : null;
-  const servicePrice = isHome
-    ? (homePriceOfService(service) ?? (parseFloat(String(service?.base_price ?? '0')) || 0))
-    : arrPrice !== null ? arrPrice : parseFloat(String(service?.arrangement_price ?? service?.base_price ?? '0')) || 0;
+  const voucherServicePriceNum =
+    gifted.price != null && gifted.price !== '' && !isNaN(parseFloat(String(gifted.price)))
+      ? parseFloat(String(gifted.price))
+      : null;
+  const servicePrice =
+    !voucher?.__package && voucherServicePriceNum !== null
+      ? voucherServicePriceNum
+      : isHome
+      ? (homePriceOfService(service) ?? (parseFloat(String(service?.base_price ?? '0')) || 0))
+      : arrPrice !== null
+      ? arrPrice
+      : parseFloat(String(service?.arrangement_price ?? service?.base_price ?? '0')) || 0;
   const addonsPrice = blockAddons.reduce((s, a) => s + (parseFloat(String(a.price ?? '0')) || 0), 0);
   const addonsDuration = blockAddons.reduce((s, a) => s + (a.duration_minutes ?? 0), 0);
   const baseDuration = (service?.duration_minutes ?? 60) || 60;
@@ -1127,9 +1153,16 @@ function ServiceSessionBlock({
     const allKnownMinutes = new Set<number>();
     if (!isHome) {
       for (let m = startMin; m < endMin; m += 30) allKnownMinutes.add(m);
+      therapistSlotsForDay.forEach((m) => {
+        if (m >= startMin && m < endMin) allKnownMinutes.add(m);
+      });
+      roomData.forEach((r) => r.free.forEach((m) => {
+        if (m >= startMin && m < endMin) allKnownMinutes.add(m);
+      }));
+    } else {
+      therapistSlotsForDay.forEach((m) => allKnownMinutes.add(m));
+      roomData.forEach((r) => r.free.forEach((m) => allKnownMinutes.add(m)));
     }
-    therapistSlotsForDay.forEach((m) => allKnownMinutes.add(m));
-    roomData.forEach((r) => r.free.forEach((m) => allKnownMinutes.add(m)));
 
     const minRequiredTherapists = isCoupleRoom && therapists.length >= 2 ? 2 : 1;
     for (const m of Array.from(allKnownMinutes).sort((a, b) => a - b)) {
@@ -1214,7 +1247,7 @@ function ServiceSessionBlock({
       arrangementName: isHome ? 'Home Service' : (selectedArrangement?.name || 'Room'),
       arrangementType: isHome ? 'home_service' : (selectedArrangement?.arrangement_type || requiredArrType),
       serviceIds: [gid],
-      services: [service],
+      services: [{ ...service, base_price: servicePrice }],
       addonIds: [],
       arrangementAddonIds: [],
       allAddons: blockAddons.map(({ id, name, price, duration_minutes }) => ({ id, name, price, duration_minutes })),
@@ -1502,6 +1535,520 @@ function ServiceSessionBlock({
   );
 }
 
+// ── Unified Home Service Session Block (1 session for entire voucher) ─────────
+
+const HOME_UNIFIED_REPORT_KEY = '__home_unified__';
+
+interface UnifiedHomeVoucherSessionBlockProps {
+  selectedGifted: GiftedService[];
+  selectedServices: ApiService[];
+  isPkg: boolean;
+  pkgId?: string;
+  selectedDate: string;
+  voucher: AnyRecord;
+  authHeader: string;
+  allSelectedAddons: PoolAddon[];
+  homeAddress: HomeAddress;
+  onHomeAddressChange: (patch: Partial<HomeAddress>) => void;
+  onReport: (key: string, report: SessionReport) => void;
+}
+
+function UnifiedHomeVoucherSessionBlock({
+  selectedGifted,
+  selectedServices,
+  isPkg,
+  pkgId,
+  selectedDate,
+  voucher,
+  authHeader,
+  allSelectedAddons,
+  homeAddress,
+  onHomeAddressChange,
+  onReport,
+}: UnifiedHomeVoucherSessionBlockProps) {
+  const [homeAvailList, setHomeAvailList] = useState<any[]>([]);
+  const [availLoading, setAvailLoading] = useState(false);
+  const [selectedTimeSlot, setSelectedTimeSlot] = useState<string>('');
+  const [selectedTherapists, setSelectedTherapists] = useState<ApiTherapist[]>([]);
+
+  // Determine how many therapists are needed: 1 by default, >1 if any service or package requires multiple therapists
+  const requiredTherapists = useMemo(() => {
+    const counts = [
+      Number((voucher.service_data as any)?.no_of_therapists_needed ?? 0) || 1,
+      ...selectedServices.map((sv) => Number((sv as any)?.no_of_therapists_needed ?? 0) || 1),
+    ];
+    return Math.min(3, Math.max(1, ...counts));
+  }, [voucher.service_data, selectedServices]);
+
+  // Extra time across all gifted services in the voucher
+  const extraTotals = useMemo(() => {
+    let minutes = 0;
+    let price = 0;
+    const perSvc: Record<string, { minutes: number; price: number }> = {};
+    for (const g of selectedGifted) {
+      const ex = g.extra ?? { minutes: 0, price: 0 };
+      perSvc[g.id] = ex;
+      minutes += ex.minutes;
+      price += ex.price;
+    }
+    return { minutes, price, perSvc };
+  }, [voucher, selectedGifted]);
+
+  const addonsDuration = useMemo(
+    () => allSelectedAddons.reduce((s, a) => s + (a.duration_minutes ?? 0), 0),
+    [allSelectedAddons]
+  );
+  const addonsPrice = useMemo(
+    () => (isPkg ? 0 : allSelectedAddons.reduce((s, a) => s + (parseFloat(String(a.price ?? 0)) || 0), 0)),
+    [allSelectedAddons, isPkg]
+  );
+
+  const servicesDuration = useMemo(
+    () =>
+      selectedGifted.reduce((sum, g) => {
+        const sv = selectedServices.find((x) => String(x.id) === g.id);
+        return sum + (g.duration || sv?.duration_minutes || 60);
+      }, 0),
+    [selectedGifted, selectedServices]
+  );
+
+  const totalDuration = servicesDuration + addonsDuration + extraTotals.minutes;
+
+  const sessionPrice = useMemo(() => {
+    if (isPkg) {
+      return parseFloat(String(voucher.total_amount ?? 0)) || 0;
+    }
+    const svcsPrice = selectedGifted.reduce((sum, g) => {
+      const gPrice = g.price != null && g.price !== '' && !isNaN(parseFloat(String(g.price))) ? parseFloat(String(g.price)) : null;
+      if (gPrice !== null) return sum + gPrice;
+      const sv = selectedServices.find((x) => String(x.id) === g.id);
+      return sum + (homePriceOfService(sv) ?? (parseFloat(String(sv?.base_price ?? '0')) || 0));
+    }, 0);
+    return svcsPrice + addonsPrice + extraTotals.price;
+  }, [isPkg, voucher.total_amount, selectedGifted, selectedServices, addonsPrice, extraTotals.price]);
+
+  const targetServiceIdsKey = useMemo(() => {
+    if (isPkg && pkgId) return pkgId;
+    return selectedGifted.map((g) => g.id).join(',');
+  }, [isPkg, pkgId, selectedGifted]);
+
+  // Fetch home-availability once for the voucher (package id if package, else all selected services)
+  useEffect(() => {
+    if (!selectedDate || !targetServiceIdsKey) {
+      setHomeAvailList([]);
+      return;
+    }
+    let cancelled = false;
+    setAvailLoading(true);
+    const ids = targetServiceIdsKey.split(',').filter(Boolean);
+    Promise.all(
+      ids.map((id) =>
+        authedFetch(`/api/v1/services/${id}/home-availability/?from_date=${selectedDate}`, {
+          headers: authHeader ? { Authorization: authHeader } : undefined,
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null)
+      )
+    )
+      .then((results) => {
+        if (!cancelled) setHomeAvailList(results.filter(Boolean));
+      })
+      .finally(() => {
+        if (!cancelled) setAvailLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedDate, targetServiceIdsKey, authHeader]);
+
+  // Combine/intersect therapists who can perform ALL services in this home voucher
+  const therapists = useMemo<ApiTherapist[]>(() => {
+    if (homeAvailList.length === 0) return [];
+    const perResp = homeAvailList.map((resp) => {
+      const list: ApiTherapist[] = Array.isArray(resp?.therapists)
+        ? resp.therapists
+        : Array.isArray(resp?.data?.therapists)
+        ? resp.data.therapists
+        : [];
+      return list;
+    });
+    const nonEmpty = perResp.filter((l) => l.length > 0);
+    if (nonEmpty.length === 0) return [];
+    if (nonEmpty.length === 1) return nonEmpty[0];
+    // Intersect by therapist ID; intersect their available timeslots on selectedDate
+    const first = nonEmpty[0];
+    return first
+      .filter((t) => {
+        const tid = String(t.id ?? t.therapist_id ?? '');
+        return nonEmpty.slice(1).every((list) => list.some((o) => String(o.id ?? o.therapist_id ?? '') === tid));
+      })
+      .map((t) => {
+        const tid = String(t.id ?? t.therapist_id ?? '');
+        const slotSets = nonEmpty.map((list) => {
+          const found = list.find((o) => String(o.id ?? o.therapist_id ?? '') === tid);
+          return new Set<string>((found?.availabilities?.[selectedDate] || []) as string[]);
+        });
+        const commonSlots = Array.from(slotSets[0]).filter((s) => slotSets.slice(1).every((st) => st.has(s)));
+        return {
+          ...t,
+          availabilities: { ...(t.availabilities || {}), [selectedDate]: commonSlots },
+        };
+      });
+  }, [homeAvailList, selectedDate]);
+
+  // Single unified timeslot grid for all services combined
+  const slots = useMemo(() => {
+    if (!selectedDate) return [] as { time: string; minutes: number; available: boolean }[];
+    const steps = Math.max(1, Math.ceil(totalDuration / 30));
+    const fitsDuration = (free: Set<number>, start: number) => {
+      for (let k = 0; k < steps; k++) {
+        if (!free.has(start + k * 30)) return false;
+      }
+      return true;
+    };
+
+    const allMinutes = new Set<number>();
+    const therapistCountByMin = new Map<number, number>();
+    for (const t of therapists) {
+      const tSlots: string[] = t.availabilities?.[selectedDate] || [];
+      const free = new Set<number>(tSlots.map((x) => parseTimeToMinutes(x)));
+      free.forEach((m) => {
+        allMinutes.add(m);
+        if (fitsDuration(free, m)) {
+          therapistCountByMin.set(m, (therapistCountByMin.get(m) ?? 0) + 1);
+        }
+      });
+    }
+
+    return Array.from(allMinutes)
+      .sort((a, b) => a - b)
+      .map((m) => {
+        const h = Math.floor(m / 60);
+        const min = m % 60;
+        const ampm = h >= 12 ? 'PM' : 'AM';
+        const hd = h % 12 === 0 ? 12 : h % 12;
+        const timeLabel = `${String(hd).padStart(2, '0')}:${String(min).padStart(2, '0')} ${ampm}`;
+        return {
+          time: timeLabel,
+          minutes: m,
+          available: (therapistCountByMin.get(m) ?? 0) >= requiredTherapists,
+        };
+      });
+  }, [selectedDate, therapists, totalDuration, requiredTherapists]);
+
+  // Clear invalid selected time slot when date/duration changes
+  useEffect(() => {
+    if (!selectedTimeSlot) return;
+    const m = parseTimeToMinutes(selectedTimeSlot);
+    const slot = slots.find((s) => s.minutes === m);
+    if (!slot || !slot.available) {
+      setSelectedTimeSlot('');
+    }
+  }, [slots, selectedTimeSlot]);
+
+  // Therapists free for the ENTIRE combined duration at the selected start time
+  const availableTherapistsForSlot = useMemo<ApiTherapist[]>(() => {
+    if (!selectedTimeSlot || !selectedDate || therapists.length === 0) return [];
+    const slotMin = parseTimeToMinutes(selectedTimeSlot);
+    const steps = Math.max(1, Math.ceil(totalDuration / 30));
+    return therapists.filter((t) => {
+      const free = new Set<number>(((t.availabilities?.[selectedDate] || []) as string[]).map((x) => parseTimeToMinutes(x)));
+      for (let k = 0; k < steps; k++) {
+        if (!free.has(slotMin + k * 30)) return false;
+      }
+      return true;
+    });
+  }, [selectedTimeSlot, selectedDate, therapists, totalDuration]);
+
+  // Keep selected therapists valid for the chosen slot (do not auto-select until slot + address are ready)
+  const addressComplete = isHomeAddressComplete(homeAddress);
+  useEffect(() => {
+    if (!selectedTimeSlot || !addressComplete) {
+      if (selectedTherapists.length > 0) setSelectedTherapists([]);
+      return;
+    }
+    const validIds = new Set(availableTherapistsForSlot.map((t) => String(t.id ?? t.therapist_id ?? '')));
+    const kept = selectedTherapists.filter((t) => validIds.has(String(t.id ?? t.therapist_id ?? '')));
+    if (kept.length !== selectedTherapists.length) {
+      setSelectedTherapists(kept);
+    }
+  }, [availableTherapistsForSlot, selectedTimeSlot, addressComplete, selectedTherapists]);
+
+  const handleToggleTherapist = (t: ApiTherapist) => {
+    const tid = String(t.id ?? t.therapist_id ?? '');
+    if (requiredTherapists <= 1) {
+      setSelectedTherapists([t]);
+      return;
+    }
+    setSelectedTherapists((prev) => {
+      const exists = prev.some((x) => String(x.id ?? x.therapist_id ?? '') === tid);
+      if (exists) {
+        return prev.filter((x) => String(x.id ?? x.therapist_id ?? '') !== tid);
+      }
+      if (prev.length >= requiredTherapists) {
+        return [...prev.slice(0, requiredTherapists - 1), t];
+      }
+      return [...prev, t];
+    });
+  };
+
+  // Build single unified VoucherSession draft for the entire home voucher
+  const draft = useMemo<VoucherSession | null>(() => {
+    if (
+      selectedServices.length === 0 ||
+      !addressComplete ||
+      !selectedTimeSlot ||
+      selectedTherapists.length < requiredTherapists
+    ) {
+      return null;
+    }
+    const primary = selectedTherapists[0];
+    const secondary = requiredTherapists >= 2 ? selectedTherapists[1] : undefined;
+    const tertiary = requiredTherapists >= 3 ? selectedTherapists[2] : undefined;
+    const primaryId = String(primary?.id ?? primary?.therapist_id ?? '');
+    if (!primaryId) return null;
+
+    return {
+      id: Math.random().toString(36).slice(2),
+      therapistId: primaryId,
+      therapistName: getTherapistDisplayName(primary),
+      therapistAvatar: primary?.avatar || primary?.photo_url,
+      secondaryTherapistId: secondary ? String(secondary.id ?? secondary.therapist_id ?? '') || undefined : undefined,
+      secondaryTherapistName: secondary ? getTherapistDisplayName(secondary) : undefined,
+      secondaryTherapistAvatar: secondary?.avatar || secondary?.photo_url,
+      tertiaryTherapistId: tertiary ? String(tertiary.id ?? tertiary.therapist_id ?? '') || undefined : undefined,
+      tertiaryTherapistName: tertiary ? getTherapistDisplayName(tertiary) : undefined,
+      tertiaryTherapistAvatar: tertiary?.avatar || tertiary?.photo_url,
+      arrangementId: '',
+      arrangementName: 'Home Service',
+      arrangementType: 'home_service',
+      serviceIds: selectedGifted.map((g) => g.id),
+      services: selectedServices.map((sv) => {
+        const g = selectedGifted.find((x) => x.id === String(sv.id));
+        const gPrice =
+          !isPkg && g?.price != null && g.price !== '' && !isNaN(parseFloat(String(g.price)))
+            ? parseFloat(String(g.price))
+            : null;
+        return gPrice !== null ? { ...sv, base_price: gPrice } : sv;
+      }),
+      addonIds: [],
+      arrangementAddonIds: [],
+      allAddons: allSelectedAddons.map(({ id, name, price, duration_minutes }) => ({ id, name, price, duration_minutes })),
+      addonUids: allSelectedAddons.map((a) => a.uid),
+      extraMinutes: extraTotals.minutes,
+      extraMinutesPrice: extraTotals.price,
+      redemptionServices: selectedGifted.map((g, idx) => ({
+        service_id: g.id,
+        service_name: g.name,
+        addon_ids: idx === 0 ? allSelectedAddons.map((a) => a.id) : [],
+        extra_time: extraTotals.perSvc[g.id]?.minutes ?? 0,
+      })),
+      startTime: selectedTimeSlot,
+      totalDuration,
+      sessionPrice,
+    };
+  }, [
+    selectedServices,
+    selectedGifted,
+    addressComplete,
+    selectedTimeSlot,
+    selectedTherapists,
+    requiredTherapists,
+    allSelectedAddons,
+    extraTotals,
+    totalDuration,
+    sessionPrice,
+  ]);
+
+  const missing =
+    selectedServices.length === 0
+      ? 'Not available for home service.'
+      : !selectedTimeSlot
+      ? 'Please select a start time slot.'
+      : !addressComplete
+      ? 'Please complete the client location address (Area, Block, Street, House / Building).'
+      : selectedTherapists.length < requiredTherapists
+      ? requiredTherapists > 1
+        ? `Please select ${requiredTherapists} available therapists.`
+        : 'Please select an available therapist.'
+      : null;
+
+  const lastReportSigRef = useRef<string>('');
+  useEffect(() => {
+    const sig = JSON.stringify({
+      missing,
+      duration: totalDuration,
+      price: sessionPrice,
+      hasDraft: Boolean(draft),
+      startTime: draft?.startTime ?? '',
+      t1: draft?.therapistId ?? '',
+      t2: draft?.secondaryTherapistId ?? '',
+      t3: draft?.tertiaryTherapistId ?? '',
+      sids: draft?.serviceIds ?? [],
+      aids: draft?.addonUids ?? [],
+    });
+    if (lastReportSigRef.current === sig) return;
+    lastReportSigRef.current = sig;
+    onReport(HOME_UNIFIED_REPORT_KEY, { draft, missing, duration: totalDuration, price: sessionPrice });
+  }, [draft, missing, totalDuration, sessionPrice, onReport]);
+
+  const roleLabels = ['Primary', 'Secondary', 'Tertiary'];
+
+  return (
+    <div className="space-y-4">
+      {/* 1. Single Timeslot Selection for ALL services in this home service voucher */}
+      <div>
+        <div className="flex items-center justify-between mb-2">
+          <div className="flex items-center gap-2">
+            <Clock className="h-4 w-4 text-emerald-500" />
+            <p className="text-sm font-extrabold text-foreground">
+              Select Start Time *{' '}
+              <span className="text-xs font-semibold text-muted-foreground">({totalDuration} min total)</span>
+            </p>
+            {availLoading && <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />}
+          </div>
+          <span className="text-xs text-muted-foreground">{slots.filter((s) => s.available).length} available</span>
+        </div>
+        {slots.length > 0 ? (
+          <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2 max-h-36 overflow-y-auto p-1" style={{ scrollbarWidth: 'none' }}>
+            {slots.map((slot) => {
+              const isSel = slot.time === selectedTimeSlot;
+              return (
+                <button
+                  key={slot.time}
+                  type="button"
+                  disabled={!slot.available}
+                  onClick={() => setSelectedTimeSlot(slot.time)}
+                  className={cn(
+                    'py-2 px-1 text-center rounded-xl text-xs font-bold border transition cursor-pointer',
+                    isSel
+                      ? 'border-emerald-600 bg-emerald-600 text-white shadow-sm ring-2 ring-emerald-500/20'
+                      : slot.available
+                      ? 'border-border/70 bg-card hover:bg-emerald-500/10 text-foreground'
+                      : 'border-border/30 bg-muted/30 text-muted-foreground/40 cursor-not-allowed line-through'
+                  )}
+                >
+                  {slot.time}
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <p className="text-xs text-muted-foreground italic">
+            {availLoading ? 'Loading available timeslots…' : 'No slots available for this date (no therapist available for home service)'}
+          </p>
+        )}
+      </div>
+
+      {/* 2. Client Location Address */}
+      <div className="rounded-2xl border border-border/80 bg-muted/10 p-4 space-y-3">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <MapPin className="h-4 w-4 text-amber-500" />
+            <div>
+              <p className="text-sm font-extrabold text-foreground">Client Location Address *</p>
+              <p className="text-[11px] text-muted-foreground">Complete address and select a time slot to choose therapist</p>
+            </div>
+          </div>
+          {addressComplete && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-[10px] font-bold text-emerald-700 dark:text-emerald-400">
+              <CheckCircle2 className="h-3 w-3" /> Complete
+            </span>
+          )}
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {([
+            ['area', 'Area / City *', 'e.g. Salmiya, Dasman, Hawally…'],
+            ['block', 'Block *', 'e.g. Block 4'],
+            ['street', 'Street *', 'e.g. Salem Al Mubarak St / Street 12'],
+            ['avenue', 'Avenue (Optional)', 'e.g. Avenue 2'],
+            ['house', 'House / Building *', 'e.g. House 14 / Tower B'],
+            ['floor', 'Floor & Apartment (Optional)', 'e.g. Floor 3, Apt 12'],
+          ] as Array<[keyof HomeAddress, string, string]>).map(([key, label, ph]) => (
+            <div key={key}>
+              <p className="mb-1 text-[11px] font-bold text-muted-foreground">{label}</p>
+              <input
+                type="text"
+                value={homeAddress[key]}
+                onChange={(e) => onHomeAddressChange({ [key]: e.target.value })}
+                placeholder={ph}
+                className="h-10 w-full rounded-xl border border-border bg-card px-3 text-xs font-medium outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/20 placeholder:text-muted-foreground/50"
+              />
+            </div>
+          ))}
+        </div>
+        <div>
+          <p className="mb-1 text-[11px] font-bold text-muted-foreground">Directions / PACI / Landmark (Optional)</p>
+          <input
+            type="text"
+            value={homeAddress.directions}
+            onChange={(e) => onHomeAddressChange({ directions: e.target.value })}
+            placeholder="e.g. Near Symphony Mall, PACI 12345678, gate code…"
+            className="h-10 w-full rounded-xl border border-border bg-card px-3 text-xs font-medium outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/20 placeholder:text-muted-foreground/50"
+          />
+        </div>
+      </div>
+
+      {/* 3. Therapist Selection (only after selecting timeslot AND completing client address) */}
+      {selectedTimeSlot && !addressComplete && (
+        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs font-medium text-amber-800 dark:text-amber-200 flex items-center gap-2">
+          <MapPin className="h-4 w-4 shrink-0 text-amber-600" />
+          <span>Please complete the required client location address fields above to select {requiredTherapists > 1 ? `${requiredTherapists} therapists` : 'a therapist'}.</span>
+        </div>
+      )}
+
+      {selectedTimeSlot && addressComplete && (
+        <div>
+          <div className="flex items-center justify-between mb-2">
+            <div className="flex items-center gap-2">
+              <User className="h-4 w-4 text-violet-500" />
+              <p className="text-sm font-extrabold text-foreground">
+                {requiredTherapists > 1
+                  ? `Select ${requiredTherapists} Therapists (${selectedTherapists.length}/${requiredTherapists} selected) *`
+                  : 'Select Therapist *'}
+              </p>
+            </div>
+          </div>
+          {availableTherapistsForSlot.length > 0 ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {availableTherapistsForSlot.map((t) => {
+                const tId = String(t.id ?? t.therapist_id ?? '');
+                const selIdx = selectedTherapists.findIndex((x) => String(x.id ?? x.therapist_id ?? '') === tId);
+                const isSel = selIdx >= 0;
+                const tName = getTherapistDisplayName(t);
+                return (
+                  <button
+                    key={tId}
+                    type="button"
+                    onClick={() => handleToggleTherapist(t)}
+                    className={cn(
+                      'flex items-center gap-2.5 rounded-xl border p-2 text-left transition cursor-pointer',
+                      isSel ? 'border-violet-500 bg-violet-500/10 ring-1 ring-violet-500' : 'border-border/70 bg-card hover:bg-muted/40'
+                    )}
+                  >
+                    <div className="h-8 w-8 rounded-full bg-violet-100 text-violet-700 font-bold text-xs flex items-center justify-center shrink-0">
+                      {getInitials(tName)}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-bold truncate text-foreground">{tName}</p>
+                      <p className="text-[10px] text-muted-foreground">
+                        {isSel && requiredTherapists > 1 ? roleLabels[selIdx] || `Therapist #${selIdx + 1}` : isSel ? 'Selected' : 'Available'}
+                      </p>
+                    </div>
+                    {isSel && <CheckCircle2 className="h-4 w-4 text-violet-500 shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="text-xs text-muted-foreground italic">No therapists available for the selected time slot.</p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ── Add Session Sub-Popup Window ─────────────────────────────────────────────
 
 interface AddVoucherSessionModalProps {
@@ -1589,7 +2136,7 @@ function AddVoucherSessionModal({
               const sr = await authedFetch(`/api/v1/services/${id}/`, { headers: authHeader ? { Authorization: authHeader } : undefined });
               const sj = await sr.json();
               const sv = (sj?.data ?? sj) as ApiService;
-              if (sv?.id && (sv as any).is_home_service_eligible !== false) all.push(sv);
+              if (sv?.id && (isPkg || (sv as any).is_home_service_eligible !== false)) all.push(sv);
             } catch {
               /* ignore */
             }
@@ -1599,8 +2146,12 @@ function AddVoucherSessionModal({
           ? wanted.map((id) => all.find((s) => String(s.id) === id)).filter((s): s is ApiService => Boolean(s))
           : all.slice(0, 1);
         setServices(list);
-        // default: still-unassigned gifted services (up to the remaining session limit) get their own block
-        setSelectedServiceIds(isPkg && list.length > 1 ? [] : list.slice(0, sessionLimit).map((s) => String(s.id)));
+        // Home service vouchers: single session containing all gifted services; Branch vouchers: existing behavior
+        setSelectedServiceIds(
+          isHome
+            ? list.map((s) => String(s.id))
+            : (isPkg && list.length > 1 ? [] : list.slice(0, sessionLimit).map((s) => String(s.id)))
+        );
       })
       .catch(() => setServices([]))
       .finally(() => setServicesLoading(false));
@@ -1660,6 +2211,19 @@ function AddVoucherSessionModal({
     setAddonAssign(next);
   };
 
+  const homeSelectedGifted = useMemo(
+    () => availableGifted.filter((g) => selectedServiceIds.includes(g.id)),
+    [availableGifted, selectedServiceIds]
+  );
+  const homeSelectedServices = useMemo(
+    () => services.filter((s) => selectedServiceIds.includes(String(s.id))),
+    [services, selectedServiceIds]
+  );
+  const homeAllSelectedAddons = useMemo(
+    () => pool.filter((a) => Boolean(assignedTo(a.uid))),
+    [pool, assignedTo]
+  );
+
   const onReport = useCallback((serviceId: string, report: SessionReport) => {
     setReports((prev) => ({ ...prev, [serviceId]: report }));
   }, []);
@@ -1668,13 +2232,17 @@ function AddVoucherSessionModal({
     [giftedServices]
   );
 
-  const totalDuration = selectedServiceIds.reduce((s, id) => s + (reports[id]?.duration ?? 0), 0);
-  const sessionPrice = selectedServiceIds.reduce((s, id) => s + (reports[id]?.price ?? 0), 0);
+  const totalDuration = isHome
+    ? (reports[HOME_UNIFIED_REPORT_KEY]?.duration ?? 0)
+    : selectedServiceIds.reduce((s, id) => s + (reports[id]?.duration ?? 0), 0);
+  const sessionPrice = isHome
+    ? (reports[HOME_UNIFIED_REPORT_KEY]?.price ?? 0)
+    : selectedServiceIds.reduce((s, id) => s + (reports[id]?.price ?? 0), 0);
 
   const [showAddonWarning, setShowAddonWarning] = useState<boolean>(false);
 
   const remainingGiftedAfterThis = availableGifted.length - selectedServiceIds.length;
-  const isLastService = remainingGiftedAfterThis <= 0;
+  const isLastService = isHome ? true : remainingGiftedAfterThis <= 0;
   const unassignedPoolAddons = useMemo(
     () => pool.filter((a) => !assignedTo(a.uid) || !selectedServiceIds.includes(assignedTo(a.uid))),
     [pool, assignedTo, selectedServiceIds]
@@ -1683,6 +2251,16 @@ function AddVoucherSessionModal({
   const doSaveDrafts = () => {
     if (selectedServiceIds.length === 0) {
       setErrorMsg('Please select at least one service.');
+      return;
+    }
+    if (isHome) {
+      const r = reports[HOME_UNIFIED_REPORT_KEY];
+      if (!r || r.missing || !r.draft) {
+        setErrorMsg(r?.missing ?? 'Please complete the home service session details.');
+        return;
+      }
+      onAdd(r.draft);
+      onClose();
       return;
     }
     const drafts: VoucherSession[] = [];
@@ -1713,10 +2291,23 @@ function AddVoucherSessionModal({
     onClose();
   };
 
-  // Submit: one session per selected service (each with its own room / time / therapist)
+  // Submit: one unified session for home service, or one session per selected service for branch
   const handleSaveSession = () => {
     if (selectedServiceIds.length === 0) {
       setErrorMsg('Please select at least one service.');
+      return;
+    }
+    if (isHome) {
+      const r = reports[HOME_UNIFIED_REPORT_KEY];
+      if (!r || r.missing || !r.draft) {
+        setErrorMsg(r?.missing ?? 'Please complete the home service session details.');
+        return;
+      }
+      if (unassignedPoolAddons.length > 0) {
+        setShowAddonWarning(true);
+        return;
+      }
+      doSaveDrafts();
       return;
     }
     for (const id of selectedServiceIds) {
@@ -1795,8 +2386,8 @@ function AddVoucherSessionModal({
                       <input
                         type="checkbox"
                         checked={checked}
-                        disabled={!sv || (availableGifted.length === 1 && !isPkg) || limitReached}
-                        onChange={() => sv && toggleService(sv)}
+                        disabled={isHome || !sv || (availableGifted.length === 1 && !isPkg) || limitReached}
+                        onChange={() => !isHome && sv && toggleService(sv)}
                         className="mt-0.5 h-4 w-4 accent-emerald-600"
                       />
                       <div className="min-w-0 flex-1">
@@ -1889,8 +2480,8 @@ function AddVoucherSessionModal({
                         </div>
                       </label>
 
-                      {/* When selected and multiple services exist in this session, allow choosing which service */}
-                      {isChecked && selectedServiceIds.length > 1 && (
+                      {/* When selected and multiple services exist in this session (branch only), allow choosing which service */}
+                      {!isHome && isChecked && selectedServiceIds.length > 1 && (
                         <div className="flex items-center gap-1.5 shrink-0 ml-2">
                           <span className="text-[10px] text-muted-foreground font-semibold">Service:</span>
                           <select
@@ -1913,37 +2504,55 @@ function AddVoucherSessionModal({
             </div>
           )}
 
-          {selectedServiceIds.map((id) => {
-            const g = availableGifted.find((x) => x.id === id);
-            if (!g) return null;
-            return (
-              <ServiceSessionBlock
-                key={id}
-                gifted={g}
-                service={services.find((x) => String(x.id) === id)}
-                servicesLoading={servicesLoading}
-                showTitle={selectedServiceIds.length > 1}
+          {isHome ? (
+            selectedServiceIds.length > 0 && (
+              <UnifiedHomeVoucherSessionBlock
+                selectedGifted={homeSelectedGifted}
+                selectedServices={homeSelectedServices}
                 isPkg={isPkg}
                 pkgId={pkgId}
-                giftedCount={giftedServices.length}
-                branchId={branchId}
                 selectedDate={selectedDate}
                 voucher={voucher}
-                availabilitiesData={availabilitiesData}
                 authHeader={authHeader}
-                addonPool={pool}
-                blockAddons={blockAddonsMap[id] ?? []}
-                assignedTo={assignedTo}
-                serviceNameOf={serviceNameOf}
-                onAssignAddon={onAssignAddon}
-                onReport={onReport}
-                isHome={isHome}
-                showAddressForm={selectedServiceIds[0] === id}
+                allSelectedAddons={homeAllSelectedAddons}
                 homeAddress={homeAddress}
-                onHomeAddressChange={onHomeAddressChange}
+                onHomeAddressChange={onHomeAddressChange ?? (() => {})}
+                onReport={onReport}
               />
-            );
-          })}
+            )
+          ) : (
+            selectedServiceIds.map((id) => {
+              const g = availableGifted.find((x) => x.id === id);
+              if (!g) return null;
+              return (
+                <ServiceSessionBlock
+                  key={id}
+                  gifted={g}
+                  service={services.find((x) => String(x.id) === id)}
+                  servicesLoading={servicesLoading}
+                  showTitle={selectedServiceIds.length > 1}
+                  isPkg={isPkg}
+                  pkgId={pkgId}
+                  giftedCount={giftedServices.length}
+                  branchId={branchId}
+                  selectedDate={selectedDate}
+                  voucher={voucher}
+                  availabilitiesData={availabilitiesData}
+                  authHeader={authHeader}
+                  addonPool={pool}
+                  blockAddons={blockAddonsMap[id] ?? []}
+                  assignedTo={assignedTo}
+                  serviceNameOf={serviceNameOf}
+                  onAssignAddon={onAssignAddon}
+                  onReport={onReport}
+                  isHome={false}
+                  showAddressForm={false}
+                  homeAddress={homeAddress}
+                  onHomeAddressChange={onHomeAddressChange}
+                />
+              );
+            })
+          )}
         </div>
 
         {/* Footer */}
@@ -2028,6 +2637,12 @@ function AddVoucherSessionModal({
           </div>
         </div>
       )}
+
+      {/* Prominent Error Alert Popup for session configuration errors */}
+      <BookingErrorAlertModal
+        error={errorMsg}
+        onClose={() => setErrorMsg(null)}
+      />
     </div>
   );
 }
@@ -2202,7 +2817,9 @@ export function RedeemVoucherModal({
     const assigned = new Set(sessions.flatMap((x) => x.serviceIds.map(String)));
     return giftedList.filter((g) => !assigned.has(g.id));
   }, [sessions, giftedList]);
-  const maxSessions = isPackageVoucher ? Math.min(5, giftedList.length) : Math.min(3, giftedList.length);
+  const maxSessions = isHomeVoucher
+    ? 1
+    : (isPackageVoucher ? Math.min(5, giftedList.length) : Math.min(3, giftedList.length));
   const serviceName = firstTruthy(voucher.service_data?.name, voucher.service_data?.service_name, 'Spa Service');
   const originalDuration = parseInt(String(voucher.total_duration ?? voucher.service_data?.duration_minutes ?? 60), 10) || 60;
 
@@ -2541,6 +3158,10 @@ export function RedeemVoucherModal({
           secondary_therapist_id: sess.secondaryTherapistId,
           secondary_therapist_name: sess.secondaryTherapistName,
         } : {}),
+        ...(sess.tertiaryTherapistId ? {
+          tertiary_therapist_id: sess.tertiaryTherapistId,
+          tertiary_therapist_name: sess.tertiaryTherapistName,
+        } : {}),
         service_arrangement_id: isHomeVoucher ? null : sess.arrangementId,
         service_arrangement_data: isHomeVoucher ? null : {
           arrangement_id: sess.arrangementId,
@@ -2585,6 +3206,63 @@ export function RedeemVoucherModal({
     const bookingNotes = isHomeVoucher && homeFormattedAddress
       ? [notes.trim(), `[Home Address: ${homeFormattedAddress}]`].filter(Boolean).join('\n\n')
       : notes;
+
+    // Compute exact voucher discount & approver for the services/addons/extra time redeemed in this booking
+    // so the created booking mirrors a discounted booking (discount, discount_requested_by, per-session discounted prices).
+    const rawVoucherDiscount = parseFloat(String(voucherProp?.discount ?? voucher?.discount ?? 0)) || 0;
+    let redeemedVoucherDiscount = 0;
+    if (rawVoucherDiscount > 0) {
+      if (isPackageVoucher) {
+        redeemedVoucherDiscount = rawVoucherDiscount;
+      } else {
+        const rawVoucherSvcs: AnyRecord[] = Array.isArray(voucherProp?.services) ? voucherProp.services : [];
+        const rawVoucherAddons: AnyRecord[] = Array.isArray(voucherProp?.addons) ? voucherProp.addons : [];
+        let itemDiscSum = 0;
+        const consumedAddonKeys = new Map<string, number>();
+        for (const sess of orderedSessions) {
+          for (const sv of sess.services) {
+            const matchSvc = rawVoucherSvcs.find(
+              (vs) => String(vs.service_id ?? vs.service_data?.id ?? '') === String(sv.id)
+            );
+            if (matchSvc) {
+              itemDiscSum += parseFloat(String(matchSvc.discount_amount ?? matchSvc.service_data?.discount_amount ?? 0)) || 0;
+              if (sess.extraMinutes > 0) {
+                itemDiscSum += parseFloat(String(matchSvc.extra_time_discount_amount ?? 0)) || 0;
+              }
+            }
+          }
+          for (const a of sess.allAddons) {
+            const aKey = String(a.id);
+            const seenCount = consumedAddonKeys.get(aKey) ?? 0;
+            const matchingAddons = [
+              ...rawVoucherSvcs.flatMap((vs) => (Array.isArray(vs.addons) ? vs.addons : [])),
+              ...rawVoucherAddons,
+            ].filter((va) => String(va.addon_id ?? va.id ?? '') === aKey);
+            const matchAddon = matchingAddons[seenCount] ?? matchingAddons[0];
+            if (matchAddon) {
+              itemDiscSum += parseFloat(String(matchAddon.discount_amount ?? 0)) || 0;
+              consumedAddonKeys.set(aKey, seenCount + 1);
+            }
+          }
+        }
+        redeemedVoucherDiscount =
+          itemDiscSum > 0
+            ? parseFloat(itemDiscSum.toFixed(3))
+            : unassignedCount === 0
+            ? rawVoucherDiscount
+            : 0;
+      }
+    }
+    const redeemedDiscountRequestedBy =
+      redeemedVoucherDiscount > 0
+        ? firstTruthy(
+            voucherProp?.discount_requested_by,
+            (voucherProp as AnyRecord)?.discountRequestedBy,
+            voucher?.discount_requested_by,
+            (voucher as AnyRecord)?.discountRequestedBy,
+            'Owner'
+          )
+        : null;
 
     const bookingPayload = {
       customer_id: customerId || voucher.recipient_id || voucher.sender_id || null,
@@ -2651,6 +3329,8 @@ export function RedeemVoucherModal({
       payment_number: resolvedPaymentNumber,
       invoice_number: resolvedInvoiceNumber,
       total_price: fmt(isPackageVoucher ? (unassignedCount === 0 ? voucherAmount : (netPayablePrice || voucherAmount)) : netPayablePrice),
+      discount: redeemedVoucherDiscount > 0 ? fmt(redeemedVoucherDiscount) : '0.000',
+      discount_requested_by: redeemedDiscountRequestedBy,
       currency,
       total_duration: totalBookingDuration,
       customer_notes: bookingNotes,
@@ -2669,9 +3349,15 @@ export function RedeemVoucherModal({
         payment_method: 'gift_voucher',
         payment_through: resolvedPaymentThrough,
         payment_id: resolvedPaymentId,
+        discount: redeemedVoucherDiscount > 0 ? fmt(redeemedVoucherDiscount) : '0.000',
+        discount_requested_by: redeemedDiscountRequestedBy,
+        gift_category: voucherProp?.gift_category ?? voucher?.gift_category ?? null,
+        ordered_items: voucherProp?.ordered_items ?? voucher?.ordered_items ?? null,
+        product_data: (voucherProp as AnyRecord)?.product_data ?? (voucher as AnyRecord)?.product_data ?? null,
         is_package: isPackageVoucher,
         package_name: pkgInfo?.name || null,
         package_price: voucherAmount,
+        voucher_total_amount: voucherAmount,
         currency,
         all_gifted_services: giftedList.map((g) => ({ id: g.id, name: g.name, duration: g.duration })),
         redeemed_services: sessions.flatMap((s) => s.services.map((sv) => ({ id: sv.id, name: sv.name, duration: sv.duration_minutes }))),
@@ -3150,6 +3836,7 @@ export function RedeemVoucherModal({
                               <p className="text-xs text-muted-foreground mt-0.5 truncate">
                                 {sess.services.map((s) => s.name).join(' + ')} · Therapist: <strong className="text-foreground">{sess.therapistName}</strong>
                                 {sess.secondaryTherapistName && ` & ${sess.secondaryTherapistName}`}
+                                {sess.tertiaryTherapistName && ` & ${sess.tertiaryTherapistName}`}
                               </p>
                             </div>
                           </div>
@@ -3218,7 +3905,7 @@ export function RedeemVoucherModal({
               {submitError && (
                 <div className="rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-2.5 text-xs text-destructive flex items-center gap-2">
                   <AlertCircle className="h-4 w-4 shrink-0" />
-                  <span>{submitError}</span>
+                  <span>{formatBookingErrorMessage(submitError).message}</span>
                 </div>
               )}
             </>
@@ -3353,6 +4040,12 @@ export function RedeemVoucherModal({
           onClose={() => setShowReceiptModal(false)}
         />
       )}
+
+      {/* Formatted Error Alert Popup */}
+      <BookingErrorAlertModal
+        error={submitError}
+        onClose={() => setSubmitError(null)}
+      />
 
     </div>
   );

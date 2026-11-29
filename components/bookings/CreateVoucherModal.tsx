@@ -16,6 +16,7 @@
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { useAppSelector } from '@/store/hooks';
 import { DiscountControl } from '@/components/bookings/DiscountControl';
+import { BookingErrorAlertModal } from '@/components/bookings/BookingErrorAlertModal';
 import { validateDiscountInput } from '@/lib/discount';
 import {
   X, Search, Loader2, ChevronDown, Check, Gift,
@@ -246,6 +247,80 @@ function getArrangementSortOrder(a: unknown): number {
     if (!isNaN(num)) return num;
   }
   return 9999;
+}
+
+function getArrangementLabel(a: Arrangement | null | undefined): string {
+  if (!a) return 'Room';
+  const raw = a as unknown as Record<string, unknown>;
+  return String(a.arrangement_name ?? raw.name ?? raw.title ?? 'Room');
+}
+
+function getBranchArrangementsForDetail(
+  detail: ServiceFullDetail | null | undefined,
+  selectedBranch: Branch | null | undefined
+): Arrangement[] {
+  if (!detail || !selectedBranch || isHomeServiceBranch(selectedBranch)) return [];
+  const bId = String(selectedBranch.id ?? selectedBranch.branch_id ?? '').trim().toLowerCase();
+  if (!bId) return [];
+
+  const matchB = (detail.branches ?? []).find(
+    (b) => String(b.id ?? b.branch_id ?? '').trim().toLowerCase() === bId
+  );
+  if (matchB?.service_arrangements?.length) {
+    return matchB.service_arrangements;
+  }
+  if (selectedBranch.service_arrangements?.length) {
+    return selectedBranch.service_arrangements;
+  }
+  return (detail.service_arrangements ?? []).filter((a: Arrangement) => {
+    const raw = a as unknown as Record<string, unknown>;
+    const aBid = String(raw.branch_id ?? '').trim().toLowerCase();
+    return !aBid || aBid === bId;
+  });
+}
+
+function groupAndSortArrangements(arrs: Arrangement[]): { key: string; list: Arrangement[] }[] {
+  const m = new Map<string, Arrangement[]>();
+  const sortedArrs = [...arrs].sort((a, b) => {
+    const orderA = getArrangementSortOrder(a);
+    const orderB = getArrangementSortOrder(b);
+    if (orderA !== orderB) return orderA - orderB;
+    return getArrangementLabel(a).localeCompare(getArrangementLabel(b), undefined, {
+      numeric: true,
+      sensitivity: 'base',
+    });
+  });
+
+  sortedArrs.forEach((a) => {
+    const raw = a as unknown as Record<string, unknown>;
+    const k =
+      String(a.arrangement_type ?? raw.type ?? '')
+        .trim()
+        .toLowerCase()
+        .replace(/[\s-]+/g, '_') || `id:${a.id}`;
+    m.set(k, [...(m.get(k) ?? []), a]);
+  });
+
+  return Array.from(m.entries())
+    .map(([key, list]) => ({ key, list }))
+    .sort((gA, gB) => {
+      const orderA = Math.min(...gA.list.map(getArrangementSortOrder));
+      const orderB = Math.min(...gB.list.map(getArrangementSortOrder));
+      if (orderA !== orderB) return orderA - orderB;
+      const nameA =
+        gA.list.length > 1
+          ? gA.key.startsWith('id:')
+            ? getArrangementLabel(gA.list[0])
+            : gA.key.replace(/_/g, ' ')
+          : getArrangementLabel(gA.list[0]);
+      const nameB =
+        gB.list.length > 1
+          ? gB.key.startsWith('id:')
+            ? getArrangementLabel(gB.list[0])
+            : gB.key.replace(/_/g, ' ')
+          : getArrangementLabel(gB.list[0]);
+      return nameA.localeCompare(nameB, undefined, { numeric: true, sensitivity: 'base' });
+    });
 }
 
 function customerLabel(c: Customer): string {
@@ -1056,7 +1131,9 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
   // each with its own add-ons and extra time.
   const [extraServices, setExtraServices] = useState<SlimService[]>([]);
   const [extraDetails, setExtraDetails] = useState<Record<string, ServiceFullDetail>>({});
-  const [extraSel, setExtraSel] = useState<Record<string, { addons: AddonItem[]; extraTime: number }>>({});
+  const [extraSel, setExtraSel] = useState<
+    Record<string, { addons: AddonItem[]; extraTime: number; arrangement: Arrangement | null }>
+  >({});
   const [extraLoading, setExtraLoading] = useState<Record<string, boolean>>({});
   const [serviceSearch, setServiceSearch] = useState('');
 
@@ -1273,14 +1350,12 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
 
         setFullDetail(detail);
 
-        // Pre-select arrangement if available for the currently selected branch
+        // Pre-select first sorted arrangement available for this service in the selected branch
         if (selectedBranch && !isHomeServiceBranch(selectedBranch)) {
-          const bId = selectedBranch.id ?? selectedBranch.branch_id;
-          const matchB = (detail.branches ?? []).find((b) => (b.id ?? b.branch_id) === bId);
-          const rawArrs = matchB?.service_arrangements ?? detail.service_arrangements ?? [];
-          const arrs = [...rawArrs].sort((a, b) => getArrangementSortOrder(a) - getArrangementSortOrder(b));
-          if (arrs.length > 0) {
-            setSelectedArrangt(arrs[0]);
+          const rawArrs = getBranchArrangementsForDetail(detail, selectedBranch);
+          const groups = groupAndSortArrangements(rawArrs);
+          if (groups.length > 0 && groups[0].list.length > 0) {
+            setSelectedArrangt(groups[0].list[0]);
           }
         }
       } catch (err) {
@@ -1309,14 +1384,29 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
         });
         if (!res.ok) throw new Error(`Error ${res.status}`);
         const data = await res.json().catch(() => ({}));
-        setExtraDetails((m) => ({ ...m, [svc.id]: (data.data ?? data) as ServiceFullDetail }));
+        const detail = (data.data ?? data) as ServiceFullDetail;
+        setExtraDetails((m) => ({ ...m, [svc.id]: detail }));
+        // Pre-select first sorted arrangement for this extra service in the selected branch
+        if (selectedBranch && !isHomeServiceBranch(selectedBranch)) {
+          const rawArrs = getBranchArrangementsForDetail(detail, selectedBranch);
+          const groups = groupAndSortArrangements(rawArrs);
+          const firstArr = groups[0]?.list[0] ?? null;
+          setExtraSel((m) => ({
+            ...m,
+            [svc.id]: {
+              addons: m[svc.id]?.addons ?? [],
+              extraTime: m[svc.id]?.extraTime ?? 0,
+              arrangement: firstArr,
+            },
+          }));
+        }
       } catch {
         setExtraDetails((m) => ({ ...m, [svc.id]: { id: svc.id, name: svc.name } as ServiceFullDetail }));
       } finally {
         setExtraLoading((m) => ({ ...m, [svc.id]: false }));
       }
     },
-    [authHeader]
+    [authHeader, selectedBranch]
   );
 
   const removeExtra = (id: string) => {
@@ -1359,7 +1449,7 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
       return;
     }
     setExtraServices((prev) => [...prev, svc]);
-    setExtraSel((m) => ({ ...m, [svc.id]: { addons: [], extraTime: 0 } }));
+    setExtraSel((m) => ({ ...m, [svc.id]: { addons: [], extraTime: 0, arrangement: null } }));
     fetchExtraDetail(svc);
   };
 
@@ -1502,17 +1592,13 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
         (d as any)?.is_packaged_services === true ||
         String((d as any)?.is_packaged_services).toLowerCase() === 'true'
     );
-  const extraArrangementPrice = (svc: SlimService): number => {
+  const extraArrangementPrice = (svc: SlimService, chosenArr: Arrangement | null): number => {
     const d = extraDetails[svc.id];
     if (isHome) {
       return parseFloat(String(d?.home_service_price ?? svc.home_service_price ?? d?.base_price ?? d?.price ?? svc.base_price ?? svc.price ?? '0')) || 0;
     }
-    const branchId = selectedBranch?.id ?? selectedBranch?.branch_id;
-    const dBranch = d?.branches?.find((b) => (b.id ?? b.branch_id) === branchId);
-    const arrs = dBranch?.service_arrangements ?? d?.service_arrangements ?? [];
-    const match = arrs.find((a) => a.id === selectedArrangt?.id);
     const base = parseFloat(String(d?.base_price ?? d?.price ?? svc.base_price ?? svc.price ?? '0')) || 0;
-    return parseFloat(String(match?.arrangement_price ?? match?.price ?? '')) || base;
+    return parseFloat(String(chosenArr?.arrangement_price ?? chosenArr?.price ?? '')) || base;
   };
   const extraRates = (svc: SlimService) => {
     const d = extraDetails[svc.id];
@@ -1524,11 +1610,26 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
   };
   const extraBreakdown = extraServices.map((svc) => {
     const d = extraDetails[svc.id];
-    const sel = extraSel[svc.id] ?? { addons: [], extraTime: 0 };
+    const sel = extraSel[svc.id] ?? { addons: [], extraTime: 0, arrangement: null };
     const packaged = isPackagedOf(svc, d);
     const rates = extraRates(svc);
+    const svcArrs = getBranchArrangementsForDetail(d, selectedBranch);
+    const svcArrangementGroups = groupAndSortArrangements(svcArrs);
+    const arrangement = isHome
+      ? null
+      : sel.arrangement && svcArrs.some((a) => a.id === sel.arrangement?.id)
+      ? sel.arrangement
+      : svcArrangementGroups[0]?.list[0] ?? null;
+    const rawSvcAddons = packaged
+      ? []
+      : arrangement?.addons?.length
+      ? arrangement.addons
+      : ((d as any)?.addons ?? (svc as any)?.addons ?? []);
+    const availableAddons: AddonItem[] = isHome
+      ? rawSvcAddons.filter((a: any) => a.is_available_for_home_service !== false)
+      : rawSvcAddons;
     const addonsList = packaged ? [] : sel.addons;
-    const price = extraArrangementPrice(svc);
+    const price = extraArrangementPrice(svc, arrangement);
     const addonsPrice = addonsList.reduce((t, a) => t + (parseFloat(a.price) || 0), 0);
     const addonsDur = addonsList.reduce((t, a) => t + (a.duration_minutes || 0), 0);
     const extraMins = rates.has ? sel.extraTime : 0;
@@ -1539,6 +1640,10 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
       detail: d,
       packaged,
       rates,
+      arrangements: svcArrs,
+      arrangementGroups: svcArrangementGroups,
+      arrangement,
+      availableAddons,
       addonsList,
       price,
       addonsPrice,
@@ -1560,8 +1665,7 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
   const totalPrice = Math.max(0, subtotalPrice - discountAmount);
   const totalDuration = (baseDuration || 60) + addonDur + extraTime + extrasTotalDuration;
 
-  // Branches & Arrangements lists
-  // With several services, only offer branches / rooms that EVERY selected service supports
+  // Branches & Primary Service Arrangements (per-service, NOT intersected across services)
   const branches: Branch[] = useMemo(() => {
     const all = (fullDetail?.branches ?? []).filter((b) => !isHomeServiceBranch(b));
     const details = extraServices.map((e) => extraDetails[e.id]).filter((d): d is ServiceFullDetail => Boolean(d?.branches?.length));
@@ -1571,82 +1675,97 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
       return details.every((d) => d.branches!.some((x) => !isHomeServiceBranch(x) && (x.id ?? x.branch_id) === bid));
     });
   }, [fullDetail, extraServices, extraDetails]);
-  const arrangements: Arrangement[] = useMemo(() => {
-    if (!selectedBranch) return [];
-    const nested = selectedBranch.service_arrangements;
-    const own: Arrangement[] = nested?.length
-      ? nested
-      : (fullDetail?.service_arrangements ?? []).filter((a: Arrangement) => {
-          const raw = a as unknown as Record<string, unknown>;
-          return !raw.branch_id || raw.branch_id === (selectedBranch.id ?? selectedBranch.branch_id);
-        });
-    const bid = selectedBranch.id ?? selectedBranch.branch_id;
-    let result = own;
-    for (const e of extraServices) {
-      const d = extraDetails[e.id];
-      if (!d) continue;
-      const dBranch = d.branches?.find((x) => (x.id ?? x.branch_id) === bid);
-      const dArrs = dBranch?.service_arrangements ?? d.service_arrangements;
-      if (!dArrs?.length) continue;
-      const ids = new Set(dArrs.map((a) => a.id));
-      result = result.filter((a) => ids.has(a.id));
-    }
-    return result;
-  }, [selectedBranch, fullDetail, extraServices, extraDetails]);
+
+  const arrangements: Arrangement[] = useMemo(
+    () => getBranchArrangementsForDetail(fullDetail, selectedBranch),
+    [fullDetail, selectedBranch]
+  );
 
   // Rooms of the same arrangement type are offered as a single choice, sorted in order
-  const arrangementGroups = useMemo(() => {
-    const m = new Map<string, Arrangement[]>();
-    // Sort individual arrangements first by sort_order (if present) then natural alphanumeric order
-    const sortedArrs = [...arrangements].sort((a, b) => {
-      const orderA = getArrangementSortOrder(a);
-      const orderB = getArrangementSortOrder(b);
-      if (orderA !== orderB) {
-        return orderA - orderB;
-      }
-      const rawA = a as unknown as Record<string, unknown>;
-      const rawB = b as unknown as Record<string, unknown>;
-      const nameA = String(a.arrangement_name ?? rawA.name ?? rawA.title ?? 'Room');
-      const nameB = String(b.arrangement_name ?? rawB.name ?? rawB.title ?? 'Room');
-      return nameA.localeCompare(nameB, undefined, { numeric: true, sensitivity: 'base' });
-    });
+  const arrangementGroups = useMemo(() => groupAndSortArrangements(arrangements), [arrangements]);
 
-    sortedArrs.forEach((a) => {
-      const raw = a as unknown as Record<string, unknown>;
-      const k = String(a.arrangement_type ?? raw.type ?? '').trim().toLowerCase().replace(/[\s-]+/g, '_') || `id:${a.id}`;
-      m.set(k, [...(m.get(k) ?? []), a]);
-    });
+  // Keep primary service arrangement synced when branch or detail changes
+  useEffect(() => {
+    if (isHome) {
+      if (selectedArrangt !== null) setSelectedArrangt(null);
+      return;
+    }
+    if (arrangementGroups.length === 0) {
+      if (selectedArrangt !== null) setSelectedArrangt(null);
+      return;
+    }
+    if (!selectedArrangt || !arrangements.some((a) => a.id === selectedArrangt.id)) {
+      setSelectedArrangt(arrangementGroups[0].list[0] ?? null);
+      setSelectedAddons([]);
+    }
+  }, [isHome, arrangementGroups, arrangements, selectedArrangt]);
 
-    return Array.from(m.entries())
-      .map(([key, list]) => ({ key, list }))
-      .sort((gA, gB) => {
-        const orderA = Math.min(...gA.list.map(getArrangementSortOrder));
-        const orderB = Math.min(...gB.list.map(getArrangementSortOrder));
-        if (orderA !== orderB) {
-          return orderA - orderB;
+  // Keep each extra service's arrangement synced when branch or its detail changes
+  useEffect(() => {
+    if (extraServices.length === 0) return;
+    setExtraSel((prev) => {
+      let changed = false;
+      const next: typeof prev = { ...prev };
+      for (const svc of extraServices) {
+        const d = extraDetails[svc.id];
+        if (!d) continue;
+        const cur = prev[svc.id] ?? { addons: [], extraTime: 0, arrangement: null };
+        if (isHome) {
+          if (cur.arrangement !== null) {
+            next[svc.id] = { ...cur, arrangement: null };
+            changed = true;
+          }
+          continue;
         }
-        const rawA0 = gA.list[0] as unknown as Record<string, unknown>;
-        const rawB0 = gB.list[0] as unknown as Record<string, unknown>;
-        const nameA = gA.list.length > 1
-          ? (gA.key.startsWith('id:') ? (gA.list[0].arrangement_name ?? '') : gA.key.replace(/_/g, ' '))
-          : String(gA.list[0].arrangement_name ?? rawA0.name ?? 'Room');
-        const nameB = gB.list.length > 1
-          ? (gB.key.startsWith('id:') ? (gB.list[0].arrangement_name ?? '') : gB.key.replace(/_/g, ' '))
-          : String(gB.list[0].arrangement_name ?? rawB0.name ?? 'Room');
-        return nameA.localeCompare(nameB, undefined, { numeric: true, sensitivity: 'base' });
-      });
-  }, [arrangements]);
+        const svcArrs = getBranchArrangementsForDetail(d, selectedBranch);
+        const groups = groupAndSortArrangements(svcArrs);
+        const firstArr = groups[0]?.list[0] ?? null;
+        if (!cur.arrangement || !svcArrs.some((a) => a.id === cur.arrangement?.id)) {
+          if (cur.arrangement?.id !== firstArr?.id) {
+            next[svc.id] = { ...cur, arrangement: firstArr, addons: [] };
+            changed = true;
+          }
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [isHome, selectedBranch, extraServices, extraDetails]);
 
+  // Single combined, deduplicated list of available add-ons across all selected non-packaged services
   const addons: AddonItem[] = useMemo(() => {
     if (isPackagedService) return [];
-    const rawList = selectedArrangt?.addons?.length
+    const seen = new Set<string>();
+    const combined: AddonItem[] = [];
+    const pushList = (list: AddonItem[] | undefined | null) => {
+      if (!Array.isArray(list)) return;
+      for (const a of list) {
+        if (!a?.id || seen.has(a.id)) continue;
+        if (isHome && a.is_available_for_home_service === false) continue;
+        seen.add(a.id);
+        combined.push(a);
+      }
+    };
+    const primaryRaw = selectedArrangt?.addons?.length
       ? selectedArrangt.addons
       : ((fullDetail as any)?.addons ?? (selectedService as any)?.addons ?? []);
-    if (isHome) {
-      return rawList.filter((a: any) => a.is_available_for_home_service !== false);
+    pushList(primaryRaw);
+    for (const e of extraBreakdown) {
+      if (!e.packaged) {
+        pushList(e.availableAddons);
+      }
     }
-    return rawList;
-  }, [isPackagedService, isHome, selectedArrangt, fullDetail, selectedService]);
+    return combined;
+  }, [isPackagedService, isHome, selectedArrangt, fullDetail, selectedService, extraBreakdown]);
+
+  // Keep selectedAddons pruned to currently available voucher add-ons
+  useEffect(() => {
+    setSelectedAddons((prev) => {
+      if (prev.length === 0) return prev;
+      const validIds = new Set(addons.map((a) => a.id));
+      const next = prev.filter((a) => validIds.has(a.id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [addons]);
 
   const toggleAddon = (addon: AddonItem, checked: boolean) =>
     setSelectedAddons((prev) => (checked ? [...prev, addon] : prev.filter((a) => a.id !== addon.id)));
@@ -1675,17 +1794,17 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
   // Validation
   const stepCategoryValid = !!selectedCategory;
   const stepProductValid = !isPhysical || !!selectedProduct;
-  // Add-ons belong to the chosen room: clear the extra services' add-ons when the room changes
-  useEffect(() => {
-    setExtraSel((m) => {
-      const next: typeof m = {};
-      for (const [id, v] of Object.entries(m)) next[id] = { ...v, addons: [] };
-      return next;
-    });
-  }, [selectedArrangt?.id]);
-
   const extraStillLoading = extraServices.some((e) => extraLoading[e.id] || !extraDetails[e.id]);
-  const stepServiceValid = !!selectedService && !!selectedBranch && (isHome || !!selectedArrangt) && !detailLoading && !extraStillLoading;
+  const allExtrasHaveRoom =
+    isHome ||
+    extraBreakdown.every((e) => e.arrangementGroups.length === 0 || Boolean(e.arrangement));
+  const stepServiceValid =
+    !!selectedService &&
+    !!selectedBranch &&
+    (isHome || !!selectedArrangt) &&
+    allExtrasHaveRoom &&
+    !detailLoading &&
+    !extraStillLoading;
   const effectiveRecipientPhone = recipientPhone.trim() || (recipient ? (customerPhone(recipient) || '').trim() : '');
   const recipientLocalPhone = sanitizeLocalPhone(effectiveRecipientPhone, recipientCountryCode);
   const recipientPhoneValid = isValidLocalPhone(recipientLocalPhone, recipientCountryCode);
@@ -1846,7 +1965,7 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
         base_price: basePrice,
         duration_minutes: baseDuration,
       },
-      // Multi-service: every gifted service with its own add-ons / extra time.
+      // Multi-service: every gifted service with its own room/arrangement, add-ons, and extra time.
       // (Legacy single-service fields above/below mirror the first service / aggregates.)
       services: [
         {
@@ -1858,6 +1977,19 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
             base_price: arrangPrice || basePrice,
             duration_minutes: baseDuration,
           },
+          ...(!isHome && selectedArrangt
+            ? {
+                service_arrangement_id: selectedArrangt.id,
+                service_arrangement_data: {
+                  id: selectedArrangt.id,
+                  room: arrName,
+                  arrangement_name: arrName,
+                  arrangement_type: selectedArrangt.arrangement_type ?? 'room',
+                  image: selectedArrangt.image ?? '',
+                  effective_price: arrangPrice || basePrice,
+                },
+              }
+            : {}),
           addons: isPackagedService
             ? []
             : selectedAddons.map((a) => ({
@@ -1871,26 +2003,42 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
           extra_time: extraTime,
           price_for_extra_time: extraTimePrice,
         },
-        ...extraBreakdown.map((e) => ({
-          service_id: e.svc.id,
-          service_data: {
-            id: e.svc.id,
-            name: e.svc.name,
-            category: e.detail?.category ?? e.svc.category ?? '',
-            base_price: e.price,
-            duration_minutes: e.baseDuration,
-          },
-          addons: e.addonsList.map((a) => ({
-            addon_id: a.id,
-            id: a.id,
-            name: a.name,
-            price: a.price,
-            duration_minutes: a.duration_minutes,
-            duration: a.duration_minutes,
-          })),
-          extra_time: e.extraMins,
-          price_for_extra_time: e.extraPrice,
-        })),
+        ...extraBreakdown.map((e) => {
+          const eArrName = e.arrangement ? getArrangementLabel(e.arrangement) : '';
+          return {
+            service_id: e.svc.id,
+            service_data: {
+              id: e.svc.id,
+              name: e.svc.name,
+              category: e.detail?.category ?? e.svc.category ?? '',
+              base_price: e.price,
+              duration_minutes: e.baseDuration,
+            },
+            ...(!isHome && e.arrangement
+              ? {
+                  service_arrangement_id: e.arrangement.id,
+                  service_arrangement_data: {
+                    id: e.arrangement.id,
+                    room: eArrName,
+                    arrangement_name: eArrName,
+                    arrangement_type: e.arrangement.arrangement_type ?? 'room',
+                    image: e.arrangement.image ?? '',
+                    effective_price: e.price,
+                  },
+                }
+              : {}),
+            addons: e.addonsList.map((a) => ({
+              addon_id: a.id,
+              id: a.id,
+              name: a.name,
+              price: a.price,
+              duration_minutes: a.duration_minutes,
+              duration: a.duration_minutes,
+            })),
+            extra_time: e.extraMins,
+            price_for_extra_time: e.extraPrice,
+          };
+        }),
       ],
       branch_id: selectedBranch?.id ?? selectedBranch?.branch_id ?? '',
       branch_data: {
@@ -1915,7 +2063,9 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
         duration: a.duration_minutes,
       })),
       extra_time: extraTime + extraBreakdown.reduce((t, e) => t + e.extraMins, 0),
-      price_for_extra_time: extraTimePrice,
+      price_for_extra_time: parseFloat(
+        (extraTimePrice + extraBreakdown.reduce((t, e) => t + e.extraPrice, 0)).toFixed(3)
+      ),
       total_duration: totalDuration,
       total_amount: totalPrice,
       discount: discountAmount,
@@ -2551,65 +2701,83 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
                   </div>
                 )}
 
-                {/* Room / Arrangements (Spa branches only; home service does not have rooms) */}
-                {!isHome && selectedBranch && arrangements.length > 0 && (
-                  <div className="min-w-0">
-                    <div className="flex items-center justify-between mb-2">
-                      <SectionLabel icon={Gift} label="Room / Arrangement" />
-                      <span className="text-[10px]" style={{ color: B.textMuted }}>
-                        {arrangementGroups.length} option{arrangementGroups.length !== 1 ? 's' : ''}
-                      </span>
-                    </div>
-                    <div
-                      className="overflow-x-auto"
-                      style={{ scrollbarWidth: 'thin', scrollbarColor: `${B.linen} transparent` }}
-                    >
-                      <div className="flex gap-3 pb-3" style={{ width: 'max-content' }}>
-                        {arrangementGroups.map(({ key, list }, idx) => {
-                          const first = list[0];
-                          const inGroup = selectedArrangt ? list.some((a) => a.id === selectedArrangt.id) : false;
-                          // several rooms of the same type are shown as one card named after the type
-                          const cardArr: Arrangement = list.length > 1
-                            ? { ...first, arrangement_name: key.startsWith('id:') ? first.arrangement_name : key.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()) }
-                            : first;
-                          return (
-                            <ArrangementCard
-                              key={key}
-                              arr={cardArr}
-                              active={inGroup}
-                              onSelect={() => {
-                                if (inGroup) return;
-                                setSelectedArrangt(first);
-                                setSelectedAddons([]);
-                              }}
-                              index={idx}
-                            />
-                          );
-                        })}
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* Extra time for Services */}
-                {selectedArrangt && extraBreakdown.length > 0 ? (
+                {/* Per-Service Configuration: Room / Arrangement (sorted by order), Extra Time & Add-ons */}
+                {selectedService && selectedBranch && !detailLoading && (
                   <div className="space-y-4">
-                    <SectionLabel icon={Timer} label="Services & Extra Time" />
-
-                    {/* Primary Service (1) */}
+                    {/* ── Primary Service (1) ── */}
                     <div
-                      className="rounded-2xl border p-4 space-y-3"
+                      className="rounded-2xl border p-4 space-y-4"
                       style={{ borderColor: B.linen, background: B.cardBg }}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <p className="text-sm font-extrabold" style={{ color: B.textMain }}>
-                          1. {selectedService?.name || 'Primary Service'}
-                        </p>
-                        <span className="text-xs font-bold" style={{ color: B.espresso }}>
-                          {fmtPrice(arrangPrice || basePrice, currency)} • {baseDuration || 60} min
+                      <div className="flex items-center justify-between gap-2 pb-2 border-b" style={{ borderColor: B.lineMuted }}>
+                        <div className="min-w-0">
+                          <p className="text-sm font-extrabold truncate" style={{ color: B.textMain }}>
+                            1. {selectedService.name}
+                          </p>
+                          {!isHome && selectedArrangt && (
+                            <p className="text-[11px] font-semibold mt-0.5" style={{ color: B.textMuted }}>
+                              Room: {getArrangementLabel(selectedArrangt)}
+                            </p>
+                          )}
+                        </div>
+                        <span className="text-xs font-extrabold shrink-0" style={{ color: B.espresso }}>
+                          {fmtPrice((arrangPrice || basePrice) + extraTimePrice, currency)} • {(baseDuration || 60) + extraTime} min
                         </span>
                       </div>
-                      {hasExtraTime ? (
+
+                      {/* Room / Arrangements for Primary Service (Spa branches only, sorted by sort_order) */}
+                      {!isHome && (
+                        <div className="min-w-0">
+                          <div className="flex items-center justify-between mb-2">
+                            <SectionLabel icon={Gift} label="Room / Arrangement" />
+                            <span className="text-[10px]" style={{ color: B.textMuted }}>
+                              {arrangementGroups.length} option{arrangementGroups.length !== 1 ? 's' : ''}
+                            </span>
+                          </div>
+                          {arrangementGroups.length > 0 ? (
+                            <div
+                              className="overflow-x-auto"
+                              style={{ scrollbarWidth: 'thin', scrollbarColor: `${B.linen} transparent` }}
+                            >
+                              <div className="flex gap-3 pb-2" style={{ width: 'max-content' }}>
+                                {arrangementGroups.map(({ key, list }, idx) => {
+                                  const first = list[0];
+                                  const inGroup = selectedArrangt ? list.some((a) => a.id === selectedArrangt.id) : false;
+                                  const cardArr: Arrangement =
+                                    list.length > 1
+                                      ? {
+                                          ...first,
+                                          arrangement_name: key.startsWith('id:')
+                                            ? getArrangementLabel(first)
+                                            : key.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
+                                        }
+                                      : { ...first, arrangement_name: getArrangementLabel(first) };
+                                  return (
+                                    <ArrangementCard
+                                      key={key}
+                                      arr={cardArr}
+                                      active={inGroup}
+                                      onSelect={() => {
+                                        if (inGroup) return;
+                                        setSelectedArrangt(first);
+                                        setSelectedAddons([]);
+                                      }}
+                                      index={idx}
+                                    />
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          ) : (
+                            <p className="text-xs text-muted-foreground italic">
+                              No rooms / arrangements available for this service in {selectedBranch.name}.
+                            </p>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Extra Time for Primary Service */}
+                      {hasExtraTime && (
                         <div>
                           <div className="flex items-center gap-2 mb-2">
                             <Timer className="h-4 w-4 text-muted-foreground/80 shrink-0" />
@@ -2623,166 +2791,219 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
                           <div className="grid grid-cols-3 gap-3">
                             {[0, 30, 60].map((mins) => {
                               const active = extraTime === mins;
+                              const p = calcExtraPrice(mins);
                               return (
                                 <button
                                   key={mins}
                                   type="button"
                                   onClick={() => setExtraTime(mins)}
                                   className={cn(
-                                    'rounded-2xl border py-2.5 px-3 text-center text-sm font-extrabold transition cursor-pointer',
+                                    'flex flex-col items-center justify-center rounded-2xl border py-2.5 px-3 text-center transition cursor-pointer',
                                     active
-                                      ? 'border-[#7C3AED] bg-[#F5F3FF] text-[#7C3AED] ring-1 ring-[#7C3AED]/25'
+                                      ? 'border-[#7C3AED] bg-[#F5F3FF] text-[#7C3AED] ring-1 ring-[#7C3AED]/25 shadow-xs'
                                       : 'border-border/80 bg-card hover:bg-muted/30 text-foreground'
                                   )}
                                 >
-                                  {mins === 0 ? 'None' : `+${mins} min`}
+                                  <span className="text-sm font-extrabold">
+                                    {mins === 0 ? 'None' : `+${mins} min`}
+                                  </span>
+                                  {mins > 0 && p > 0 && (
+                                    <span className="text-[10px] font-semibold opacity-75 mt-0.5">
+                                      +{p.toFixed(3)} {currency}
+                                    </span>
+                                  )}
                                 </button>
                               );
                             })}
                           </div>
                         </div>
-                      ) : (
-                        <p className="text-xs text-muted-foreground italic">No extra time options available for this service</p>
                       )}
                     </div>
 
-                    {/* Additional Services (2, 3, ...) */}
+                    {/* ── Additional Services (2, 3, ...) ── */}
                     {extraBreakdown.map((e, idx) => {
-                      const sel = extraSel[e.svc.id] ?? { addons: [], extraTime: 0 };
+                      const sel = extraSel[e.svc.id] ?? { addons: [], extraTime: 0, arrangement: e.arrangement };
+                      const isSvcLoading = Boolean(extraLoading[e.svc.id] || !e.detail);
                       return (
                         <div
                           key={e.svc.id}
-                          className="rounded-2xl border p-4 space-y-3"
+                          className="rounded-2xl border p-4 space-y-4"
                           style={{ borderColor: B.linen, background: B.cardBg }}
                         >
-                          <div className="flex items-center justify-between gap-2">
-                            <p className="text-sm font-extrabold" style={{ color: B.textMain }}>
-                              {idx + 2}. {e.svc.name}
-                            </p>
-                            <span className="text-xs font-bold" style={{ color: B.espresso }}>
+                          <div className="flex items-center justify-between gap-2 pb-2 border-b" style={{ borderColor: B.lineMuted }}>
+                            <div className="min-w-0">
+                              <p className="text-sm font-extrabold truncate" style={{ color: B.textMain }}>
+                                {idx + 2}. {e.svc.name}
+                              </p>
+                              {!isHome && e.arrangement && (
+                                <p className="text-[11px] font-semibold mt-0.5" style={{ color: B.textMuted }}>
+                                  Room: {getArrangementLabel(e.arrangement)}
+                                </p>
+                              )}
+                            </div>
+                            <span className="text-xs font-extrabold shrink-0" style={{ color: B.espresso }}>
                               {fmtPrice(e.total, currency)} • {e.duration} min
                             </span>
                           </div>
-                          {e.rates.has && (
-                            <div>
-                              <div className="flex items-center gap-2 mb-2">
-                                <Timer className="h-4 w-4 text-muted-foreground/80 shrink-0" />
-                                <span className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
-                                  Extra time
-                                </span>
-                                <span className="text-[11px] text-muted-foreground/75">
-                                  ({e.rates.price.toFixed(3)} {currency} / {e.rates.mins} min)
-                                </span>
-                              </div>
-                              <div className="grid grid-cols-3 gap-3">
-                                {[0, 30, 60].map((mins) => {
-                                  const active = sel.extraTime === mins;
-                                  return (
-                                    <button
-                                      key={mins}
-                                      type="button"
-                                      onClick={() =>
-                                        setExtraSel((m) => ({
-                                          ...m,
-                                          [e.svc.id]: { ...(m[e.svc.id] ?? { addons: [], extraTime: 0 }), extraTime: mins },
-                                        }))
-                                      }
-                                      className={cn(
-                                        'rounded-2xl border py-2.5 px-3 text-center text-sm font-extrabold transition cursor-pointer',
-                                        active
-                                          ? 'border-[#7C3AED] bg-[#F5F3FF] text-[#7C3AED] ring-1 ring-[#7C3AED]/25'
-                                          : 'border-border/80 bg-card hover:bg-muted/30 text-foreground'
-                                      )}
-                                    >
-                                      {mins === 0 ? 'None' : `+${mins} min`}
-                                    </button>
-                                  );
-                                })}
-                              </div>
+
+                          {isSvcLoading ? (
+                            <div className="flex items-center gap-2 text-xs py-2" style={{ color: B.textMuted }}>
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" style={{ color: B.espresso }} />
+                              Loading rooms & options for {e.svc.name}…
                             </div>
+                          ) : (
+                            <>
+                              {/* Room / Arrangements for this service (sorted by sort_order) */}
+                              {!isHome && (
+                                <div className="min-w-0">
+                                  <div className="flex items-center justify-between mb-2">
+                                    <SectionLabel icon={Gift} label="Room / Arrangement" />
+                                    <span className="text-[10px]" style={{ color: B.textMuted }}>
+                                      {e.arrangementGroups.length} option{e.arrangementGroups.length !== 1 ? 's' : ''}
+                                    </span>
+                                  </div>
+                                  {e.arrangementGroups.length > 0 ? (
+                                    <div
+                                      className="overflow-x-auto"
+                                      style={{ scrollbarWidth: 'thin', scrollbarColor: `${B.linen} transparent` }}
+                                    >
+                                      <div className="flex gap-3 pb-2" style={{ width: 'max-content' }}>
+                                        {e.arrangementGroups.map(({ key, list }, gIdx) => {
+                                          const first = list[0];
+                                          const inGroup = e.arrangement
+                                            ? list.some((a) => a.id === e.arrangement?.id)
+                                            : false;
+                                          const cardArr: Arrangement =
+                                            list.length > 1
+                                              ? {
+                                                  ...first,
+                                                  arrangement_name: key.startsWith('id:')
+                                                    ? getArrangementLabel(first)
+                                                    : key.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
+                                                }
+                                              : { ...first, arrangement_name: getArrangementLabel(first) };
+                                          return (
+                                            <ArrangementCard
+                                              key={key}
+                                              arr={cardArr}
+                                              active={inGroup}
+                                              onSelect={() => {
+                                                if (inGroup) return;
+                                                setExtraSel((m) => ({
+                                                  ...m,
+                                                  [e.svc.id]: {
+                                                    ...(m[e.svc.id] ?? { addons: [], extraTime: 0, arrangement: null }),
+                                                    arrangement: first,
+                                                    addons: [],
+                                                  },
+                                                }));
+                                              }}
+                                              index={gIdx}
+                                            />
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <p className="text-xs text-muted-foreground italic">
+                                      No rooms / arrangements available for this service in {selectedBranch.name}.
+                                    </p>
+                                  )}
+                                </div>
+                              )}
+
+                              {/* Extra Time for this service */}
+                              {e.rates.has && (
+                                <div>
+                                  <div className="flex items-center gap-2 mb-2">
+                                    <Timer className="h-4 w-4 text-muted-foreground/80 shrink-0" />
+                                    <span className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                                      Extra time
+                                    </span>
+                                    <span className="text-[11px] text-muted-foreground/75">
+                                      ({e.rates.price.toFixed(3)} {currency} / {e.rates.mins} min)
+                                    </span>
+                                  </div>
+                                  <div className="grid grid-cols-3 gap-3">
+                                    {[0, 30, 60].map((mins) => {
+                                      const active = sel.extraTime === mins;
+                                      const p =
+                                        mins > 0
+                                          ? parseFloat(((mins / e.rates.mins) * e.rates.price).toFixed(3))
+                                          : 0;
+                                      return (
+                                        <button
+                                          key={mins}
+                                          type="button"
+                                          onClick={() =>
+                                            setExtraSel((m) => ({
+                                              ...m,
+                                              [e.svc.id]: {
+                                                ...(m[e.svc.id] ?? {
+                                                  addons: [],
+                                                  extraTime: 0,
+                                                  arrangement: e.arrangement,
+                                                }),
+                                                extraTime: mins,
+                                              },
+                                            }))
+                                          }
+                                          className={cn(
+                                            'flex flex-col items-center justify-center rounded-2xl border py-2.5 px-3 text-center transition cursor-pointer',
+                                            active
+                                              ? 'border-[#7C3AED] bg-[#F5F3FF] text-[#7C3AED] ring-1 ring-[#7C3AED]/25 shadow-xs'
+                                              : 'border-border/80 bg-card hover:bg-muted/30 text-foreground'
+                                          )}
+                                        >
+                                          <span className="text-sm font-extrabold">
+                                            {mins === 0 ? 'None' : `+${mins} min`}
+                                          </span>
+                                          {mins > 0 && p > 0 && (
+                                            <span className="text-[10px] font-semibold opacity-75 mt-0.5">
+                                              +{p.toFixed(3)} {currency}
+                                            </span>
+                                          )}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              )}
+                            </>
                           )}
                         </div>
                       );
                     })}
-                  </div>
-                ) : selectedArrangt && hasExtraTime ? (
-                  <div>
-                    <div className="flex items-center gap-2 mb-2.5">
-                      <Timer className="h-4 w-4 text-muted-foreground/80 shrink-0" />
-                      <span className="text-[11px] sm:text-xs font-bold uppercase tracking-wider text-muted-foreground">
-                        EXTRA TIME
-                      </span>
-                      <span className="text-[11px] sm:text-xs font-normal normal-case text-muted-foreground/75">
-                        ({svcExtraPrice.toFixed(3)} {currency} / {svcExtraMinutes} min)
-                      </span>
-                    </div>
 
-                    <div className="grid grid-cols-3 gap-3">
-                      {[0, 30, 60].map((mins) => {
-                        const active = extraTime === mins;
-                        return (
-                          <button
-                            key={mins}
-                            type="button"
-                            onClick={() => setExtraTime(mins)}
-                            className={cn(
-                              'flex flex-col items-center justify-center rounded-2xl border py-3 px-3 transition cursor-pointer text-center min-h-[66px]',
-                              active
-                                ? 'border-[#7C3AED] bg-[#F5F3FF] dark:bg-[#7C3AED]/15 ring-1 ring-[#7C3AED]/25 shadow-sm'
-                                : 'border-border/80 bg-card hover:bg-muted/30 hover:border-border text-foreground',
-                            )}
-                          >
-                            {mins === 0 ? (
-                              <span
-                                className={cn(
-                                  'text-base font-extrabold',
-                                  active ? 'text-[#7C3AED] dark:text-purple-300' : 'text-foreground',
-                                )}
-                              >
-                                None
+                    {/* ── Separate Add-ons Section (shown once for the entire gift voucher) ── */}
+                    {!isPackagedService &&
+                      (isHome || selectedArrangt || extraBreakdown.some((e) => Boolean(e.arrangement))) &&
+                      addons.length > 0 && (
+                        <div
+                          className="rounded-2xl border p-4 space-y-3"
+                          style={{ borderColor: B.linen, background: B.cardBg }}
+                        >
+                          <div className="flex items-center justify-between">
+                            <SectionLabel icon={Package} label="Add-ons (optional)" />
+                            {selectedAddons.length > 0 && (
+                              <span className="text-xs font-extrabold" style={{ color: B.espresso }}>
+                                {selectedAddons.length} selected • +{fmtPrice(addonPrice, currency)}
                               </span>
-                            ) : (
-                              <>
-                                <span
-                                  className={cn(
-                                    'text-base font-extrabold leading-none',
-                                    active ? 'text-[#7C3AED] dark:text-purple-300' : 'text-foreground',
-                                  )}
-                                >
-                                  +{mins}
-                                </span>
-                                <span
-                                  className={cn(
-                                    'text-[11px] font-medium mt-1 leading-none',
-                                    active ? 'text-[#7C3AED]/80 dark:text-purple-300/80' : 'text-muted-foreground',
-                                  )}
-                                >
-                                  min
-                                </span>
-                              </>
                             )}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                ) : null}
-
-                {/* Add-ons (optional) — shown at the last of each services extra time */}
-                {!isPackagedService && selectedArrangt && addons.length > 0 && (
-                  <div>
-                    <SectionLabel icon={Package} label="Add-ons (optional)" />
-                    <div className="grid gap-2 sm:grid-cols-2">
-                      {addons.map((addon) => (
-                        <AddonCheckbox
-                          key={addon.id}
-                          addon={addon}
-                          checked={selectedAddons.some((a) => a.id === addon.id)}
-                          onChange={(checked) => toggleAddon(addon, checked)}
-                          currency={currency}
-                        />
-                      ))}
-                    </div>
+                          </div>
+                          <div className="grid gap-2 sm:grid-cols-2">
+                            {addons.map((addon) => (
+                              <AddonCheckbox
+                                key={addon.id}
+                                addon={addon}
+                                checked={selectedAddons.some((a) => a.id === addon.id)}
+                                onChange={(checked) => toggleAddon(addon, checked)}
+                                currency={currency}
+                              />
+                            ))}
+                          </div>
+                        </div>
+                      )}
                   </div>
                 )}
               </div>
@@ -3033,10 +3254,25 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
                         {[selectedService?.name, ...extraServices.map((x) => x.name)].filter(Boolean).join(' + ')}
                       </span>
                     </div>
-                    <div className="flex justify-between">
-                      <span className="text-muted-foreground">Branch & Room:</span>
-                      <span className="font-bold">
-                        {selectedBranch?.name} • {selectedArrangt?.arrangement_name}
+                    <div className="flex justify-between gap-3">
+                      <span className="text-muted-foreground">
+                        {isHome ? 'Branch:' : extraServices.length > 0 ? 'Branch & Rooms:' : 'Branch & Room:'}
+                      </span>
+                      <span className="font-bold text-right">
+                        {isHome
+                          ? selectedBranch?.name
+                          : extraServices.length > 0
+                          ? `${selectedBranch?.name} • ${[
+                              selectedArrangt ? `${selectedService?.name}: ${getArrangementLabel(selectedArrangt)}` : null,
+                              ...extraBreakdown.map((e) =>
+                                e.arrangement ? `${e.svc.name}: ${getArrangementLabel(e.arrangement)}` : null
+                              ),
+                            ]
+                              .filter(Boolean)
+                              .join(' | ')}`
+                          : [selectedBranch?.name, selectedArrangt ? getArrangementLabel(selectedArrangt) : null]
+                              .filter(Boolean)
+                              .join(' • ')}
                       </span>
                     </div>
                     {deliveryMode === 'scheduled' && scheduledDeliveryDate && (
@@ -3061,9 +3297,10 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
                           onDiscountChange={setDiscount}
                           discountRequestedBy={discountRequestedBy}
                           onDiscountRequestedByChange={setDiscountRequestedBy}
+                          hideItemBreakdown={Boolean(isPackagedService)}
                           previewItems={[
                             ...(selectedService
-                              ? [{ label: selectedService.name, price: basePrice }]
+                              ? [{ label: selectedService.name, price: arrangPrice || basePrice }]
                               : []),
                             ...extraBreakdown.map((e) => ({
                               label: e.svc.name,
@@ -3080,8 +3317,14 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
                               })),
                             ),
                             ...(extraTimePrice > 0
-                              ? [{ label: `Extra Time`, price: extraTimePrice }]
+                              ? [{ label: `Extra Time (${selectedService?.name ?? 'Service'})`, price: extraTimePrice }]
                               : []),
+                            ...extraBreakdown
+                              .filter((e) => e.extraPrice > 0)
+                              .map((e) => ({
+                                label: `Extra Time (${e.svc.name})`,
+                                price: e.extraPrice,
+                              })),
                           ]}
                         />
                       </div>
@@ -3288,6 +3531,13 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
           onClose={() => setShowCreateCustomer(false)}
         />
       )}
+
+      {/* Formatted Error Alert Popup */}
+      <BookingErrorAlertModal
+        error={paymentSubmitError}
+        onClose={() => setPaymentSubmitError(null)}
+        titleOverride="Gift Voucher Error"
+      />
     </>
   );
 }

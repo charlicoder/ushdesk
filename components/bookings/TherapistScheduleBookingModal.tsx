@@ -24,6 +24,7 @@ import { exceedsMaxDuration, maxDurationMessage } from '@/lib/booking-duration';
 import { useAppSelector } from '@/store/hooks';
 import { usePermissions } from '@/hooks/use-permissions';
 import { DiscountControl } from '@/components/bookings/DiscountControl';
+import { BookingErrorAlertModal, formatBookingErrorMessage } from '@/components/bookings/BookingErrorAlertModal';
 import { validateDiscountInput } from '@/lib/discount';
 import { checkBookingCancellationEligibility } from '@/lib/cancellation-policy';
 import { buildAppointmentWindow, nowWithTimezone, toZonedIsoFromLocal } from '@/lib/datetime';
@@ -3096,7 +3097,7 @@ export function TherapistScheduleBookingModal({
           <div className="px-6 py-3 space-y-3">
             {submitError && step < 4 && (
               <div className="flex items-center gap-2.5 rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-2.5 text-sm text-destructive">
-                <AlertCircle className="h-4 w-4 shrink-0" /><span>{submitError}</span>
+                <AlertCircle className="h-4 w-4 shrink-0" /><span>{formatBookingErrorMessage(submitError).message}</span>
               </div>
             )}
             <div className="flex gap-2">
@@ -3276,6 +3277,12 @@ export function TherapistScheduleBookingModal({
           onClose={() => setShowReceiptModal(false)}
         />
       )}
+
+      {/* Formatted Error Alert Popup */}
+      <BookingErrorAlertModal
+        error={submitError}
+        onClose={() => setSubmitError(null)}
+      />
     </>
   );
 }
