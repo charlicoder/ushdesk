@@ -1689,6 +1689,12 @@ export default function TherapistSchedulePage() {
             const payMap: Record<string, string> = {};
             const statusMap: Record<string, string> = {};
             const sessionsMap: Record<string, any[]> = {};
+            const bpMetaMap: Record<string, {
+              therapist_id?: string;
+              secondary_therapist_id?: string;
+              start?: string;
+              end?: string;
+            }> = {};
             const bpBookings: any[] = [];
 
             // Process booknpay bookings
@@ -1700,6 +1706,10 @@ export default function TherapistSchedulePage() {
                 bpBookings.push(bk);
                 const ps = String(bk.payment_status ?? (bk.payment_data as any)?.status ?? '').toLowerCase().trim();
                 const st = String(bk.status ?? (bk as any).booking_status ?? '').toLowerCase().trim();
+                const tId = String(bk.therapist_id ?? (bk.therapist_data as any)?.id ?? '').trim() || undefined;
+                const secId = bk.secondary_therapist_id ? String(bk.secondary_therapist_id).trim() : undefined;
+                const stIso = String(bk.appointment_start ?? bk.start ?? '').trim() || undefined;
+                const enIso = String(bk.appointment_end ?? bk.end ?? '').trim() || undefined;
                 const ids = [bk.id, bk.booking_id, bk.bookings_id, (bk as any).booking_number].filter(Boolean).map(String);
                 for (const id of ids) {
                   if (ps) payMap[id] = ps;
@@ -1707,6 +1717,12 @@ export default function TherapistSchedulePage() {
                   if (Array.isArray(bk.sessions) && bk.sessions.length > 0) {
                     sessionsMap[id] = bk.sessions as any[];
                   }
+                  bpMetaMap[id] = {
+                    therapist_id: tId,
+                    secondary_therapist_id: secId,
+                    start: stIso,
+                    end: enIso,
+                  };
                 }
               }
             }
@@ -1741,14 +1757,19 @@ export default function TherapistSchedulePage() {
                 String(bk.bookings_id ?? ''),
                 String(bk.id ?? ''),
                 String((bk as any).booking_number ?? ''),
-              ].find(id => id && (payMap[id] || statusMap[id] || sessionsMap[id]));
+              ].find(id => id && (payMap[id] || statusMap[id] || sessionsMap[id] || bpMetaMap[id]));
 
               if (!matchId) return bk;
+              const meta = bpMetaMap[matchId];
               return {
                 ...bk,
                 ...(payMap[matchId] ? { payment_status: payMap[matchId] } : {}),
                 ...(statusMap[matchId] ? { status: statusMap[matchId] } : {}),
                 ...(sessionsMap[matchId] ? { sessions: sessionsMap[matchId] } : {}),
+                ...(meta?.therapist_id ? { therapist_id: meta.therapist_id } : {}),
+                ...(meta ? { secondary_therapist_id: meta.secondary_therapist_id } : {}),
+                ...(meta?.start ? { start: meta.start } : {}),
+                ...(meta?.end ? { end: meta.end } : {}),
               };
             });
 
