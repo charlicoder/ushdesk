@@ -4,7 +4,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   CalendarDays, Filter, Download, Printer, RefreshCw, Search, X,
   Building2, Check, RotateCcw, Loader2, AlertCircle, ChevronLeft,
-  ChevronRight, CreditCard, Layers,
+  ChevronRight, CreditCard, Layers, FileSpreadsheet, FileText,
 } from 'lucide-react';
 import { DashboardShell } from '@/components/dashboard/shell';
 import { PageHeader } from '@/components/dashboard/page-header';
@@ -19,10 +19,62 @@ import { useAppSelector } from '@/store/hooks';
 
 type ItemCategoryKey = 'spa' | 'voucher' | 'course';
 type PaymentTypeKey = 'gift_voucher' | 'service';
+type ExportReportFormat = 'xlsx' | 'csv';
+type ReportFieldCategory = 'General' | 'Service' | 'Financial' | 'Parties' | 'Audit';
+
+interface BookingSalesReportField {
+  id: string;
+  label: string;
+  category: ReportFieldCategory;
+  defaultSelected: boolean;
+  numeric?: boolean;
+}
+
+const BOOKING_SALES_REPORT_FIELDS: BookingSalesReportField[] = [
+  // General
+  { id: 'date', label: 'Date', category: 'General', defaultSelected: true },
+  { id: 'document', label: 'Document / Booking #', category: 'General', defaultSelected: true },
+  { id: 'branch_name', label: 'Branch', category: 'General', defaultSelected: true },
+  { id: 'item_label', label: 'Item Category', category: 'General', defaultSelected: true },
+  { id: 'payment_type', label: 'Payment Type', category: 'General', defaultSelected: true },
+  { id: 'booking_type', label: 'Booking Type', category: 'General', defaultSelected: false },
+  { id: 'status', label: 'Status', category: 'General', defaultSelected: false },
+
+  // Service
+  { id: 'description', label: 'Description / Services', category: 'Service', defaultSelected: true },
+  { id: 'therapists', label: 'Staff / Therapists', category: 'Service', defaultSelected: true },
+  { id: 'qty', label: 'Qty', category: 'Service', defaultSelected: true, numeric: true },
+  { id: 'duration', label: 'Duration (min)', category: 'Service', defaultSelected: false, numeric: true },
+
+  // Financial
+  { id: 'cost', label: 'Cost', category: 'Financial', defaultSelected: true, numeric: true },
+  { id: 'disc', label: 'Discount', category: 'Financial', defaultSelected: true, numeric: true },
+  { id: 'discount_requested_by', label: 'Discount Requested By', category: 'Financial', defaultSelected: false },
+  { id: 'profit_pct', label: 'Profit %', category: 'Financial', defaultSelected: true },
+  { id: 'total', label: 'Final Total', category: 'Financial', defaultSelected: true, numeric: true },
+  { id: 'currency', label: 'Currency', category: 'Financial', defaultSelected: true },
+  { id: 'payment_provider', label: 'Payment Provider', category: 'Financial', defaultSelected: false },
+  { id: 'payment_method', label: 'Payment Method', category: 'Financial', defaultSelected: false },
+  { id: 'payment_through', label: 'Sales Channel', category: 'Financial', defaultSelected: false },
+  { id: 'invoice_number', label: 'Invoice Number', category: 'Financial', defaultSelected: false },
+  { id: 'payment_number', label: 'Payment Number', category: 'Financial', defaultSelected: false },
+
+  // Parties
+  { id: 'client', label: 'Client Name', category: 'Parties', defaultSelected: true },
+  { id: 'client_phone', label: 'Client Phone', category: 'Parties', defaultSelected: false },
+  { id: 'voucher_number', label: 'Voucher Number', category: 'Parties', defaultSelected: false },
+
+  // Audit
+  { id: 'created_by', label: 'Created By', category: 'Audit', defaultSelected: false },
+  { id: 'completed_at', label: 'Completed At', category: 'Audit', defaultSelected: false },
+];
+
+const REPORT_FIELD_CATEGORIES: ReportFieldCategory[] = ['General', 'Service', 'Financial', 'Parties', 'Audit'];
 
 interface SalesLineRow {
   key: string;
   bookingId: string;
+  booking: Booking;
   dateIso: string;         // YYYY-MM-DD (Kuwait)
   dateDisplay: string;     // DD/MM/YYYY
   document: string;        // Booking # / Invoice #
@@ -353,6 +405,7 @@ function expandCompletedBookings(bookings: Booking[]): SalesLineRow[] {
     rows.push({
       key: `${b.id}-main`,
       bookingId: b.id,
+      booking: b,
       dateIso: dIso,
       dateDisplay,
       document: docNo,
@@ -410,6 +463,15 @@ export default function BookingSalesReportPage() {
   const [draftFilters, setDraftFilters] = useState<ReportFilters>(EMPTY_FILTERS);
   const [filterOpen, setFilterOpen] = useState(false);
   const [detailBookingId, setDetailBookingId] = useState<string | null>(null);
+
+  // Selection & Report Export modal state
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportFormat, setExportFormat] = useState<ExportReportFormat>('xlsx');
+  const [exportScope, setExportScope] = useState<'all' | 'selected'>('all');
+  const [selectedFieldIds, setSelectedFieldIds] = useState<Set<string>>(
+    () => new Set(BOOKING_SALES_REPORT_FIELDS.filter((f) => f.defaultSelected).map((f) => f.id)),
+  );
 
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [branchOptions, setBranchOptions] = useState<string[]>([]);
@@ -478,15 +540,18 @@ export default function BookingSalesReportPage() {
     void loadData();
   }, [loadData]);
 
-  // Close popup on Escape
+  // Close popups on Escape
   useEffect(() => {
-    if (!filterOpen) return;
+    if (!filterOpen && !exportModalOpen) return;
     const h = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setFilterOpen(false);
+      if (e.key === 'Escape') {
+        if (exportModalOpen) setExportModalOpen(false);
+        else if (filterOpen) setFilterOpen(false);
+      }
     };
     window.addEventListener('keydown', h);
     return () => window.removeEventListener('keydown', h);
-  }, [filterOpen]);
+  }, [filterOpen, exportModalOpen]);
 
   // Expand completed bookings into ledger line items
   const allRows = useMemo(() => expandCompletedBookings(bookings), [bookings]);
@@ -580,41 +645,223 @@ export default function BookingSalesReportPage() {
     });
   };
 
-  // CSV Export
-  const handleExportCsv = () => {
-    const headers = ['Branch', 'Date', 'Document', 'Client', 'Staff / Therapists', 'Item', 'Description', 'Qty', 'Cost', 'Disc', 'Profit', 'Total'];
-    const esc = (v: unknown) => {
-      const s = String(v ?? '');
-      return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-    };
-    const lines = [
-      headers.map(esc).join(','),
-      ...filteredRows.map((r) =>
-        [
-          r.branchName,
-          r.dateDisplay,
-          r.document,
-          r.client,
-          r.therapists,
-          r.itemLabel,
-          r.description,
-          fmtQty(r.qty),
-          fmtAmt(r.cost),
-          fmtAmt(r.disc),
-          `${r.profitPct}%`,
-          fmtAmt(r.total),
-        ]
-          .map(esc)
-          .join(','),
-      ),
-    ];
-    const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `booking-sales-report-${startIso}-to-${endIso}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+  // ── Row Selection (Multiselect) ──
+  const selectedFilteredRows = useMemo(
+    () => filteredRows.filter((r) => selectedKeys.has(r.key)),
+    [filteredRows, selectedKeys],
+  );
+  const pageKeys = useMemo(() => paginatedRows.map((r) => r.key), [paginatedRows]);
+  const isAllPageSelected = pageKeys.length > 0 && pageKeys.every((k) => selectedKeys.has(k));
+  const isSomePageSelected = pageKeys.some((k) => selectedKeys.has(k)) && !isAllPageSelected;
+
+  const toggleRowSelection = (key: string) => {
+    setSelectedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const togglePageSelection = () => {
+    setSelectedKeys((prev) => {
+      const next = new Set(prev);
+      if (isAllPageSelected) {
+        pageKeys.forEach((k) => next.delete(k));
+      } else {
+        pageKeys.forEach((k) => next.add(k));
+      }
+      return next;
+    });
+  };
+
+  const selectAllFiltered = () => {
+    setSelectedKeys(new Set(filteredRows.map((r) => r.key)));
+  };
+
+  const clearSelection = () => {
+    setSelectedKeys(new Set());
+  };
+
+  const openExportModal = (scope?: 'all' | 'selected') => {
+    const resolvedScope = scope ?? (selectedFilteredRows.length > 0 ? 'selected' : 'all');
+    setExportScope(resolvedScope);
+    setExportModalOpen(true);
+  };
+
+  const handleToggleField = (fieldId: string) => {
+    setSelectedFieldIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(fieldId)) next.delete(fieldId);
+      else next.add(fieldId);
+      return next;
+    });
+  };
+
+  const handleToggleFieldCategory = (category: ReportFieldCategory) => {
+    const catFieldIds = BOOKING_SALES_REPORT_FIELDS.filter((f) => f.category === category).map((f) => f.id);
+    const allSelected = catFieldIds.every((id) => selectedFieldIds.has(id));
+    setSelectedFieldIds((prev) => {
+      const next = new Set(prev);
+      catFieldIds.forEach((id) => {
+        if (allSelected) next.delete(id);
+        else next.add(id);
+      });
+      return next;
+    });
+  };
+
+  const getRowFieldValue = (r: SalesLineRow, fieldId: string): string => {
+    const b = r.booking;
+    const raw = (b.raw ?? {}) as Record<string, any>;
+    switch (fieldId) {
+      case 'date': return r.dateDisplay;
+      case 'document': return r.document;
+      case 'branch_name': return r.branchName;
+      case 'item_label': return r.itemLabel;
+      case 'payment_type': return r.paymentType === 'gift_voucher' ? 'Gift Voucher' : 'Service';
+      case 'booking_type': return String(raw.booking_type || b.booking_type || '—');
+      case 'status': return String(b.status || 'completed');
+      case 'description': return r.descriptionLines.join(' | ') || r.description;
+      case 'therapists': return r.therapistList.length > 0 ? r.therapistList.join(', ') : '—';
+      case 'qty': return fmtQty(r.qty);
+      case 'duration': return String(Number(raw.total_duration ?? raw.duration_minutes ?? b.duration_minutes ?? 0) || 0);
+      case 'cost': return fmtAmt(r.cost);
+      case 'disc': return fmtAmt(r.disc);
+      case 'discount_requested_by': return String(raw.discount_requested_by || raw.pricing_details?.discount_requested_by || raw.voucher_data?.discount_requested_by || '—');
+      case 'profit_pct': return `${r.profitPct}%`;
+      case 'total': return fmtAmt(r.total);
+      case 'currency': return r.currency || 'KWD';
+      case 'payment_provider': return String(b.payment_provider || b.payment_gateway || '—');
+      case 'payment_method': return String(b.payment_method || '—');
+      case 'payment_through': return String(raw.payment_through || b.payment_through || '—');
+      case 'invoice_number': return String(raw.invoice_number || (b as any).invoice_number || raw.payment_data?.invoice_number || '—');
+      case 'payment_number': return String(b.payment_number || raw.payment_number || raw.payment_data?.payment_number || '—');
+      case 'client': return r.client;
+      case 'client_phone': return String(b.customer_phone || raw.customer_data?.phone_number || raw.customer_phone || '—');
+      case 'voucher_number': return String(raw.voucher_data?.voucher_number || raw.voucher_number || '—');
+      case 'created_by': return String(raw.created_by_user_data?.name || raw.created_by_name || raw.created_by_user || '—');
+      case 'completed_at': {
+        const comp = raw.completed_at || b.appointment_end || b.appointment_start;
+        return comp ? fmtSlashDate(dateKey(String(comp))) : '—';
+      }
+      default: return '—';
+    }
+  };
+
+  // Generate XLSX / CSV Report
+  const handleGenerateReport = () => {
+    const activeFields = BOOKING_SALES_REPORT_FIELDS.filter((f) => selectedFieldIds.has(f.id));
+    if (activeFields.length === 0) return;
+
+    const targetRows =
+      exportScope === 'selected' && selectedFilteredRows.length > 0
+        ? selectedFilteredRows
+        : filteredRows;
+    if (targetRows.length === 0) return;
+
+    const nowStr = new Date().toISOString().slice(0, 10);
+
+    if (exportFormat === 'csv') {
+      const esc = (v: unknown) => {
+        const s = String(v ?? '');
+        return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+      };
+      const lines = [
+        activeFields.map((f) => esc(f.label)).join(','),
+        ...targetRows.map((r) => activeFields.map((f) => esc(getRowFieldValue(r, f.id))).join(',')),
+      ];
+      const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.setAttribute('href', url);
+      link.setAttribute('download', `ushspa_booking_sales_report_${startIso}_to_${endIso}_${nowStr}.csv`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    } else {
+      const escXml = (s: string) =>
+        s
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&apos;');
+
+      const headerXml = activeFields
+        .map((f) => `<Cell ss:StyleID="Header"><Data ss:Type="String">${escXml(f.label)}</Data></Cell>`)
+        .join('');
+
+      const rowsXml = targetRows
+        .map((r) => {
+          const cells = activeFields
+            .map((f) => {
+              const val = getRowFieldValue(r, f.id);
+              const isNum = Boolean(f.numeric) && /^-?\d+(\.\d+)?$/.test(val);
+              const type = isNum ? 'Number' : 'String';
+              const style = isNum ? 'Number' : 'Data';
+              return `<Cell ss:StyleID="${style}"><Data ss:Type="${type}">${escXml(val)}</Data></Cell>`;
+            })
+            .join('');
+          return `<Row>${cells}</Row>`;
+        })
+        .join('\n');
+
+      const xmlContent = `<?xml version="1.0" encoding="UTF-8"?>
+<?mso-application progid="Excel.Sheet"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+ xmlns:o="urn:schemas-microsoft-com:office:office"
+ xmlns:x="urn:schemas-microsoft-com:office:excel"
+ xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+ <Styles>
+  <Style ss:ID="Default" ss:Name="Normal">
+   <Alignment ss:Vertical="Center"/>
+   <Font ss:FontName="Calibri" ss:Size="10" ss:Color="#1F2937"/>
+  </Style>
+  <Style ss:ID="Header">
+   <Alignment ss:Horizontal="Left" ss:Vertical="Center" ss:WrapText="1"/>
+   <Borders>
+    <Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="2" ss:Color="#111827"/>
+   </Borders>
+   <Font ss:FontName="Calibri" ss:Size="10" ss:Bold="1" ss:Color="#FFFFFF"/>
+   <Interior ss:Color="#1E293B" ss:Pattern="Solid"/>
+  </Style>
+  <Style ss:ID="Data">
+   <Alignment ss:Vertical="Center"/>
+   <Borders>
+    <Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#E2E8F0"/>
+   </Borders>
+  </Style>
+  <Style ss:ID="Number">
+   <Alignment ss:Horizontal="Right" ss:Vertical="Center"/>
+   <Borders>
+    <Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#E2E8F0"/>
+   </Borders>
+   <NumberFormat ss:Format="#,##0.000"/>
+  </Style>
+ </Styles>
+ <Worksheet ss:Name="Booking Sales Report">
+  <Table>
+   ${activeFields.map(() => '<Column ss:AutoFitWidth="1" ss:Width="135"/>').join('\n   ')}
+   <Row ss:Height="24">${headerXml}</Row>
+   ${rowsXml}
+  </Table>
+ </Worksheet>
+</Workbook>`;
+
+      const blob = new Blob([xmlContent], { type: 'application/vnd.ms-excel;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.setAttribute('href', url);
+      link.setAttribute('download', `ushspa_booking_sales_report_${startIso}_to_${endIso}_${nowStr}.xls`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    }
+
+    setExportModalOpen(false);
   };
 
   // Last month preset
@@ -651,12 +898,16 @@ export default function BookingSalesReportPage() {
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={handleExportCsv}
+            onClick={() => openExportModal()}
             disabled={filteredRows.length === 0}
-            className="flex items-center gap-1.5 rounded-xl border border-border/60 bg-card px-3 py-2 text-xs font-semibold text-foreground hover:bg-muted/60 disabled:opacity-40 transition shadow-xs cursor-pointer"
+            className="flex items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs font-bold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-40 transition shadow-xs cursor-pointer"
           >
-            <Download className="h-3.5 w-3.5" />
-            <span>Export CSV</span>
+            <FileSpreadsheet className="h-3.5 w-3.5" />
+            <span>
+              {selectedFilteredRows.length > 0
+                ? `Generate Report (${selectedFilteredRows.length})`
+                : 'Generate Report'}
+            </span>
           </button>
           <button
             type="button"
@@ -831,6 +1082,41 @@ export default function BookingSalesReportPage() {
         </div>
       )}
 
+      {/* Selection Action Bar (hidden on print) */}
+      {selectedFilteredRows.length > 0 && (
+        <div className="no-print mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-primary/30 bg-primary/5 px-4 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="font-bold text-foreground">
+              {selectedFilteredRows.length.toLocaleString()} selected
+            </span>
+            {selectedFilteredRows.length < filteredRows.length && (
+              <button
+                type="button"
+                onClick={selectAllFiltered}
+                className="font-semibold text-primary hover:underline cursor-pointer"
+              >
+                Select all {filteredRows.length.toLocaleString()} filtered
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={clearSelection}
+              className="font-semibold text-muted-foreground hover:text-foreground cursor-pointer"
+            >
+              Clear selection
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => openExportModal('selected')}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-3.5 py-1.5 text-xs font-bold text-white shadow-xs transition cursor-pointer"
+          >
+            <FileSpreadsheet className="h-3.5 w-3.5" />
+            <span>Export Selected ({selectedFilteredRows.length})</span>
+          </button>
+        </div>
+      )}
+
       {/* ── Classic Paper Sales Ledger Sheet (matches old system screenshot) ── */}
       <div className="sales-sheet mt-5 rounded-2xl border border-border/60 bg-white text-[#1A1A1A] shadow-sm p-5 sm:p-8">
         {/* Report Title & Start/End Block */}
@@ -851,6 +1137,19 @@ export default function BookingSalesReportPage() {
           <table className="w-full border-collapse text-left text-[12.5px]">
             <thead>
               <tr className="bg-[#F6F6F6] border-b-2 border-[#333333] text-[#222222] font-bold">
+                <th className="no-print py-2 px-2.5 w-9 text-center">
+                  <input
+                    type="checkbox"
+                    aria-label="Select all bookings on this page"
+                    checked={isAllPageSelected}
+                    ref={(el) => {
+                      if (el) el.indeterminate = isSomePageSelected;
+                    }}
+                    onChange={togglePageSelection}
+                    disabled={paginatedRows.length === 0}
+                    className="h-4 w-4 rounded border-[#CCCCCC] accent-primary cursor-pointer align-middle"
+                  />
+                </th>
                 <th className="py-2 px-2.5 whitespace-nowrap">Date</th>
                 <th className="py-2 px-2.5 whitespace-nowrap">Document</th>
                 <th className="py-2 px-2.5 whitespace-nowrap">Client</th>
@@ -867,7 +1166,7 @@ export default function BookingSalesReportPage() {
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan={11} className="py-16 text-center text-[#666666]">
+                  <td colSpan={12} className="py-16 text-center text-[#666666]">
                     <div className="inline-flex items-center gap-2">
                       <Loader2 className="h-4 w-4 animate-spin text-[#543C30]" />
                       <span>Loading completed booking sales…</span>
@@ -876,7 +1175,7 @@ export default function BookingSalesReportPage() {
                 </tr>
               ) : groupedPage.length === 0 ? (
                 <tr>
-                  <td colSpan={11} className="py-16 text-center text-[#777777]">
+                  <td colSpan={12} className="py-16 text-center text-[#777777]">
                     No completed bookings found for the selected date range and filters.
                   </td>
                 </tr>
@@ -886,7 +1185,7 @@ export default function BookingSalesReportPage() {
                     {/* Branch Section Header */}
                     <tr>
                       <td
-                        colSpan={11}
+                        colSpan={12}
                         className="pt-5 pb-2 px-2.5 text-[14px] font-bold text-[#1A1A1A]"
                       >
                         {group.branch}
@@ -894,11 +1193,28 @@ export default function BookingSalesReportPage() {
                     </tr>
 
                     {/* Line Items */}
-                    {group.rows.map((r) => (
+                    {group.rows.map((r) => {
+                      const isRowSelected = selectedKeys.has(r.key);
+                      return (
                       <tr
                         key={r.key}
-                        className="hover:bg-[#FAF7F5] transition-colors text-[#333333] align-top border-b border-[#F2F2F2]"
+                        className={cn(
+                          'hover:bg-[#FAF7F5] transition-colors text-[#333333] align-top border-b border-[#F2F2F2]',
+                          isRowSelected && 'bg-primary/5',
+                        )}
                       >
+                        <td
+                          className="no-print py-2 px-2.5 w-9 text-center"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <input
+                            type="checkbox"
+                            aria-label={`Select booking ${r.document}`}
+                            checked={isRowSelected}
+                            onChange={() => toggleRowSelection(r.key)}
+                            className="h-4 w-4 rounded border-[#CCCCCC] accent-primary cursor-pointer align-middle"
+                          />
+                        </td>
                         <td className="py-2 px-2.5 whitespace-nowrap tabular-nums">{r.dateDisplay}</td>
                         <td className="py-2 px-2.5 whitespace-nowrap font-mono text-[12px]">
                           {r.bookingId ? (
@@ -965,11 +1281,12 @@ export default function BookingSalesReportPage() {
                           {fmtAmt(r.total)}
                         </td>
                       </tr>
-                    ))}
+                      );
+                    })}
 
                     {/* Branch Subtotal */}
                     <tr className="border-t border-[#E5E5E5] bg-[#FAFAFA] text-[12px] font-semibold text-[#222222]">
-                      <td colSpan={6} className="py-1.5 px-2.5 text-right text-[#555555]">
+                      <td colSpan={7} className="py-1.5 px-2.5 text-right text-[#555555]">
                         Subtotal — {group.branch} ({group.rows.length})
                       </td>
                       <td className="py-1.5 px-2.5 text-right tabular-nums">
@@ -995,7 +1312,7 @@ export default function BookingSalesReportPage() {
             {!loading && filteredRows.length > 0 && (
               <tfoot>
                 <tr className="border-t-2 border-[#333333] bg-[#F6F6F6] text-[13px] font-bold text-[#111111]">
-                  <td colSpan={6} className="py-2.5 px-2.5">
+                  <td colSpan={7} className="py-2.5 px-2.5">
                     Grand Total ({filteredRows.length.toLocaleString()} items)
                   </td>
                   <td className="py-2.5 px-2.5 text-right tabular-nums">
@@ -1264,6 +1581,259 @@ export default function BookingSalesReportPage() {
           </div>
         </div>
       )}
+
+      {/* ── Generate Booking Sales Report Modal (XLSX / CSV + Column Picker) ── */}
+      {exportModalOpen && (() => {
+        const targetCount =
+          exportScope === 'selected' && selectedFilteredRows.length > 0
+            ? selectedFilteredRows.length
+            : filteredRows.length;
+        return (
+          <div
+            className="no-print fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-xs p-4"
+            onClick={() => setExportModalOpen(false)}
+          >
+            <div
+              className="w-full max-w-2xl max-h-[90vh] flex flex-col rounded-3xl border border-border bg-card shadow-2xl overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* Header */}
+              <div className="flex items-center justify-between border-b border-border/50 px-6 py-4 bg-muted/20 shrink-0">
+                <div className="flex items-center gap-3">
+                  <div className="grid h-10 w-10 place-items-center rounded-2xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                    <FileSpreadsheet className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-foreground">Generate Booking Sales Report</h3>
+                    <p className="text-xs text-muted-foreground mt-0.5">
+                      Export {targetCount.toLocaleString()} completed booking{targetCount !== 1 ? 's' : ''} with custom columns
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setExportModalOpen(false)}
+                  className="grid h-8 w-8 place-items-center rounded-xl text-muted-foreground hover:bg-muted hover:text-foreground transition cursor-pointer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              {/* Body */}
+              <div className="flex-1 overflow-y-auto p-6 space-y-6">
+                {/* Export Scope (when a subset is selected) */}
+                {selectedFilteredRows.length > 0 && selectedFilteredRows.length < filteredRows.length && (
+                  <div className="space-y-2">
+                    <label className="text-xs font-bold uppercase tracking-wider text-muted-foreground block">
+                      Export Scope
+                    </label>
+                    <div className="grid grid-cols-2 gap-2 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setExportScope('selected')}
+                        className={cn(
+                          'flex items-center justify-between p-2.5 rounded-xl border font-semibold transition cursor-pointer',
+                          exportScope === 'selected'
+                            ? 'border-primary bg-primary/10 text-primary'
+                            : 'border-border bg-card text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        <span>Selected Bookings</span>
+                        <span className="font-mono font-bold text-foreground">{selectedFilteredRows.length}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setExportScope('all')}
+                        className={cn(
+                          'flex items-center justify-between p-2.5 rounded-xl border font-semibold transition cursor-pointer',
+                          exportScope === 'all'
+                            ? 'border-primary bg-primary/10 text-primary'
+                            : 'border-border bg-card text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        <span>All Filtered Bookings</span>
+                        <span className="font-mono font-bold text-foreground">{filteredRows.length}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* 1. Format Selection (XLSX / CSV) */}
+                <div className="space-y-2">
+                  <label className="text-xs font-bold uppercase tracking-wider text-muted-foreground block">
+                    1. Choose Report Format
+                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {/* XLSX */}
+                    <button
+                      type="button"
+                      onClick={() => setExportFormat('xlsx')}
+                      className={cn(
+                        'flex flex-col items-start p-3.5 rounded-2xl border text-left transition cursor-pointer',
+                        exportFormat === 'xlsx'
+                          ? 'border-emerald-500/80 bg-emerald-500/10 ring-1 ring-emerald-500/30'
+                          : 'border-border bg-card hover:bg-muted/40',
+                      )}
+                    >
+                      <div className="flex items-center justify-between w-full mb-1.5">
+                        <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                          <FileSpreadsheet className="h-4 w-4" />
+                        </div>
+                        {exportFormat === 'xlsx' && (
+                          <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                        )}
+                      </div>
+                      <span className="font-bold text-xs text-foreground">Excel Workbook</span>
+                      <span className="text-[10px] text-muted-foreground mt-0.5">
+                        Formatted spreadsheet (.xlsx / .xls)
+                      </span>
+                    </button>
+
+                    {/* CSV */}
+                    <button
+                      type="button"
+                      onClick={() => setExportFormat('csv')}
+                      className={cn(
+                        'flex flex-col items-start p-3.5 rounded-2xl border text-left transition cursor-pointer',
+                        exportFormat === 'csv'
+                          ? 'border-blue-500/80 bg-blue-500/10 ring-1 ring-blue-500/30'
+                          : 'border-border bg-card hover:bg-muted/40',
+                      )}
+                    >
+                      <div className="flex items-center justify-between w-full mb-1.5">
+                        <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-blue-500/15 text-blue-600 dark:text-blue-400">
+                          <FileText className="h-4 w-4" />
+                        </div>
+                        {exportFormat === 'csv' && (
+                          <span className="h-2 w-2 rounded-full bg-blue-500" />
+                        )}
+                      </div>
+                      <span className="font-bold text-xs text-foreground">CSV Table</span>
+                      <span className="text-[10px] text-muted-foreground mt-0.5">
+                        UTF-8 comma-separated (.csv)
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* 2. Column Selection */}
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between flex-wrap gap-2">
+                    <div>
+                      <label className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                        2. Select Report Columns
+                      </label>
+                      <p className="text-[11px] text-muted-foreground mt-0.5">
+                        <strong className="text-foreground">{selectedFieldIds.size}</strong> of {BOOKING_SALES_REPORT_FIELDS.length} columns selected
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedFieldIds(new Set(BOOKING_SALES_REPORT_FIELDS.map((f) => f.id)))}
+                        className="text-xs font-semibold text-primary hover:underline cursor-pointer"
+                      >
+                        Select All
+                      </button>
+                      <span className="text-muted-foreground/40">•</span>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedFieldIds(new Set())}
+                        className="text-xs font-semibold text-muted-foreground hover:text-foreground cursor-pointer"
+                      >
+                        Deselect All
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Category Filter Chips */}
+                  <div className="flex flex-wrap gap-1.5">
+                    {REPORT_FIELD_CATEGORIES.map((cat) => {
+                      const catFields = BOOKING_SALES_REPORT_FIELDS.filter((f) => f.category === cat);
+                      const count = catFields.filter((f) => selectedFieldIds.has(f.id)).length;
+                      const isAll = count === catFields.length;
+                      return (
+                        <button
+                          key={cat}
+                          type="button"
+                          onClick={() => handleToggleFieldCategory(cat)}
+                          className={cn(
+                            'inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-xs font-semibold border transition cursor-pointer',
+                            isAll
+                              ? 'bg-primary/10 border-primary/40 text-primary'
+                              : count > 0
+                              ? 'bg-muted border-border text-foreground'
+                              : 'bg-background border-border/60 text-muted-foreground hover:bg-muted/40',
+                          )}
+                        >
+                          <span>{cat}</span>
+                          <span className="text-[10px] px-1 rounded-md bg-background/80 font-mono font-bold">
+                            {count}/{catFields.length}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Checkbox Grid */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-[300px] overflow-y-auto p-2 border border-border/50 rounded-2xl bg-muted/10">
+                    {BOOKING_SALES_REPORT_FIELDS.map((field) => {
+                      const isChecked = selectedFieldIds.has(field.id);
+                      return (
+                        <label
+                          key={field.id}
+                          className={cn(
+                            'flex items-center gap-2.5 rounded-xl border px-3 py-2 text-xs cursor-pointer transition select-none',
+                            isChecked
+                              ? 'border-primary/40 bg-primary/5 text-foreground font-semibold'
+                              : 'border-border/50 bg-card text-muted-foreground hover:text-foreground hover:bg-muted/40',
+                          )}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => handleToggleField(field.id)}
+                            className="h-4 w-4 rounded border-border accent-primary cursor-pointer shrink-0"
+                          />
+                          <span className="truncate flex-1">{field.label}</span>
+                          <span className="text-[10px] text-muted-foreground/80 shrink-0">{field.category}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* Footer */}
+              <div className="flex items-center justify-between border-t border-border/40 bg-muted/20 px-6 py-4 shrink-0">
+                <span className="text-xs text-muted-foreground">
+                  {selectedFieldIds.size === 0
+                    ? 'Select at least 1 column'
+                    : `${targetCount.toLocaleString()} row${targetCount !== 1 ? 's' : ''} · ${selectedFieldIds.size} col${selectedFieldIds.size !== 1 ? 's' : ''}`}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setExportModalOpen(false)}
+                    className="rounded-xl border border-border bg-card px-4 py-2 text-xs font-semibold text-foreground hover:bg-muted cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedFieldIds.size === 0 || targetCount === 0}
+                    onClick={handleGenerateReport}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 px-5 py-2 text-xs font-bold text-white shadow-xs transition cursor-pointer"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Export {exportFormat.toUpperCase()}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* ── Booking Details Popup Modal ── */}
       {detailBookingId && (
