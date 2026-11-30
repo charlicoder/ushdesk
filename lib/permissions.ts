@@ -84,6 +84,7 @@ export const PERMISSIONS = {
 
   // ── Reports menu & submenus ──────────────────────────────────────────────────
   REPORTS:               'deskmenu.reports',
+  REPORTS_OVERVIEW:      'deskmenu.reports.overview',
   REPORTS_GIFT_VOUCHER:  'deskmenu.reports.gift_voucher',
   REPORTS_BOOKING_SALES: 'deskmenu.reports.booking_sales',
 } as const;
@@ -855,6 +856,7 @@ export function hasPermission(
   }
   if (
     permission === PERMISSIONS.REPORTS ||
+    permission === PERMISSIONS.REPORTS_OVERVIEW ||
     permission === PERMISSIONS.REPORTS_GIFT_VOUCHER ||
     permission === PERMISSIONS.REPORTS_BOOKING_SALES
   ) {
