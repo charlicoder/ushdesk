@@ -9,6 +9,7 @@ import {
   ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, X, ExternalLink, Hash, Home,
   History, Info, UserCheck, Copy, Check, Plus, Banknote, Printer, Loader2,
   FileText, Receipt, Eye, ShieldCheck, Filter, TrendingUp,
+  FileSpreadsheet, Download, Trash2, Edit3, BellOff, AlertTriangle,
 } from 'lucide-react';
 
 function getPageNumbers(current: number, total: number): (number | 'ellipsis')[] {
@@ -44,6 +45,55 @@ import {
 import { BookingSalesReportModal, type BookingSalesPeriod } from '@/components/bookings/BookingSalesReportModal';
 import { getAssignedBranchId, getAssignedBranchName } from '@/lib/branchScope';
 
+type ExportReportFormat = 'xlsx' | 'csv';
+type BookingFieldCategory = 'General' | 'Service' | 'Financial' | 'Parties' | 'Audit';
+
+interface BookingExportField {
+  id: string;
+  label: string;
+  category: BookingFieldCategory;
+  defaultSelected: boolean;
+  numeric?: boolean;
+}
+
+const BOOKING_EXPORT_FIELDS: BookingExportField[] = [
+  { id: 'booking_number', label: 'Booking Number', category: 'General', defaultSelected: true },
+  { id: 'appointment_date', label: 'Appointment Date', category: 'General', defaultSelected: true },
+  { id: 'appointment_time', label: 'Appointment Time', category: 'General', defaultSelected: true },
+  { id: 'branch_name', label: 'Branch', category: 'General', defaultSelected: true },
+  { id: 'booking_type', label: 'Booking Type', category: 'General', defaultSelected: true },
+  { id: 'status', label: 'Status', category: 'General', defaultSelected: true },
+  { id: 'channel', label: 'Channel / Source', category: 'General', defaultSelected: true },
+  { id: 'service_name', label: 'Service(s)', category: 'Service', defaultSelected: true },
+  { id: 'therapist_name', label: 'Therapist', category: 'Service', defaultSelected: true },
+  { id: 'arrangement_name', label: 'Room / Arrangement', category: 'Service', defaultSelected: false },
+  { id: 'duration', label: 'Duration (min)', category: 'Service', defaultSelected: true, numeric: true },
+  { id: 'payment_status', label: 'Payment Status', category: 'Financial', defaultSelected: true },
+  { id: 'payment_gateway', label: 'Payment Gateway', category: 'Financial', defaultSelected: false },
+  { id: 'payment_method', label: 'Payment Method', category: 'Financial', defaultSelected: false },
+  { id: 'discount', label: 'Discount', category: 'Financial', defaultSelected: true, numeric: true },
+  { id: 'total_amount', label: 'Total Amount', category: 'Financial', defaultSelected: true, numeric: true },
+  { id: 'currency', label: 'Currency', category: 'Financial', defaultSelected: true },
+  { id: 'payment_number', label: 'Payment Number', category: 'Financial', defaultSelected: false },
+  { id: 'customer_name', label: 'Customer Name', category: 'Parties', defaultSelected: true },
+  { id: 'customer_phone', label: 'Customer Phone', category: 'Parties', defaultSelected: true },
+  { id: 'created_at', label: 'Created At', category: 'Audit', defaultSelected: false },
+  { id: 'booking_id', label: 'Booking UUID', category: 'Audit', defaultSelected: false },
+];
+
+const BOOKING_FIELD_CATEGORIES: BookingFieldCategory[] = ['General', 'Service', 'Financial', 'Parties', 'Audit'];
+
+const BATCH_STATUS_OPTIONS: { value: string; label: string }[] = [
+  { value: 'confirmed', label: 'Confirmed' },
+  { value: 'checked_in', label: 'Checked In' },
+  { value: 'in_progress', label: 'In Progress' },
+  { value: 'completed', label: 'Completed' },
+  { value: 'parked', label: 'Parked' },
+  { value: 'no_show', label: 'No Show' },
+  { value: 'cancelled', label: 'Cancelled' },
+  { value: 'requested', label: 'Requested' },
+];
+
 // ── Page ───────────────────────────────────────────────────────────────────────
 export default function BookingListPage() {
   const [search,          setSearch]          = useState('');
@@ -63,6 +113,21 @@ export default function BookingListPage() {
   const [dateRange,  setDateRange]  = useState<DateRange>({});
   const [salesMenuOpen, setSalesMenuOpen] = useState(false);
   const [salesPeriod, setSalesPeriod] = useState<BookingSalesPeriod | null>(null);
+
+  // Multiselect, Export & Silent Batch Actions state
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportFormat, setExportFormat] = useState<ExportReportFormat>('xlsx');
+  const [exportScope, setExportScope] = useState<'all' | 'selected'>('all');
+  const [selectedFieldIds, setSelectedFieldIds] = useState<Set<string>>(
+    () => new Set(BOOKING_EXPORT_FIELDS.filter((f) => f.defaultSelected).map((f) => f.id)),
+  );
+  const [batchStatusModalOpen, setBatchStatusModalOpen] = useState(false);
+  const [batchTargetStatus, setBatchTargetStatus] = useState('completed');
+  const [batchStatusReason, setBatchStatusReason] = useState('');
+  const [batchDeleteModalOpen, setBatchDeleteModalOpen] = useState(false);
+  const [batchSubmitting, setBatchSubmitting] = useState(false);
+  const [batchFeedback, setBatchFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
   const { user } = useAppSelector((state) => state.auth);
   const [assignedBranch, setAssignedBranch] = useState<{ id: string | null; name: string | null }>(() => ({
@@ -219,6 +284,301 @@ export default function BookingListPage() {
   const totalPages   = pagination?.total_pages ?? Math.max(1, Math.ceil(totalCount / pageSize));
   const pageNumbers  = useMemo(() => getPageNumbers(page, totalPages), [page, totalPages]);
 
+  // ── Multiselect Helpers ──
+  const selectedBookings = useMemo(
+    () => filtered.filter((b) => selectedIds.has(b.id)),
+    [filtered, selectedIds],
+  );
+  const pageIds = useMemo(() => filtered.map((b) => b.id), [filtered]);
+  const isAllPageSelected = pageIds.length > 0 && pageIds.every((id) => selectedIds.has(id));
+  const isSomePageSelected = pageIds.some((id) => selectedIds.has(id)) && !isAllPageSelected;
+
+  const toggleRowSelection = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const togglePageSelection = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (isAllPageSelected) {
+        pageIds.forEach((id) => next.delete(id));
+      } else {
+        pageIds.forEach((id) => next.add(id));
+      }
+      return next;
+    });
+  };
+
+  const selectAllOnPage = () => {
+    setSelectedIds(new Set(pageIds));
+  };
+
+  const clearSelection = () => {
+    setSelectedIds(new Set());
+  };
+
+  // Escape closes batch/export modals
+  useEffect(() => {
+    if (!exportModalOpen && !batchStatusModalOpen && !batchDeleteModalOpen) return;
+    const h = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !batchSubmitting) {
+        if (exportModalOpen) setExportModalOpen(false);
+        else if (batchStatusModalOpen) setBatchStatusModalOpen(false);
+        else if (batchDeleteModalOpen) setBatchDeleteModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', h);
+    return () => window.removeEventListener('keydown', h);
+  }, [exportModalOpen, batchStatusModalOpen, batchDeleteModalOpen, batchSubmitting]);
+
+  const openExportModal = (scope?: 'all' | 'selected') => {
+    setExportScope(scope ?? (selectedBookings.length > 0 ? 'selected' : 'all'));
+    setExportModalOpen(true);
+  };
+
+  const handleToggleField = (fieldId: string) => {
+    setSelectedFieldIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(fieldId)) next.delete(fieldId);
+      else next.add(fieldId);
+      return next;
+    });
+  };
+
+  const handleToggleFieldCategory = (category: BookingFieldCategory) => {
+    const catFieldIds = BOOKING_EXPORT_FIELDS.filter((f) => f.category === category).map((f) => f.id);
+    const allSelected = catFieldIds.every((id) => selectedFieldIds.has(id));
+    setSelectedFieldIds((prev) => {
+      const next = new Set(prev);
+      catFieldIds.forEach((id) => {
+        if (allSelected) next.delete(id);
+        else next.add(id);
+      });
+      return next;
+    });
+  };
+
+  const getBookingFieldValue = (b: Booking, fieldId: string): string => {
+    const raw = (b.raw ?? {}) as Record<string, any>;
+    switch (fieldId) {
+      case 'booking_number': return b.booking_number || b.id.slice(0, 8);
+      case 'appointment_date': return formatDate(b.appointment_start);
+      case 'appointment_time': return `${formatTime(b.appointment_start)} - ${formatTime(b.appointment_end)}`;
+      case 'branch_name': return b.branch_name || '—';
+      case 'booking_type': return b.booking_type || '—';
+      case 'status': return b.status || '—';
+      case 'channel': return b.channel || b.source || b.payment_through || '—';
+      case 'service_name': return b.service_name || '—';
+      case 'therapist_name': return b.therapist_name || '—';
+      case 'arrangement_name': return b.arrangement_name || '—';
+      case 'duration': return String(b.total_duration || b.duration_minutes || 0);
+      case 'payment_status': return (b.payment_status || 'unpaid').replace(/_/g, ' ');
+      case 'payment_gateway': return b.payment_gateway || b.payment_provider || '—';
+      case 'payment_method': return b.payment_method || '—';
+      case 'discount': return (parseFloat(String(b.discount || raw.discount || 0)) || 0).toFixed(3);
+      case 'total_amount': return (parseFloat(String(b.total_amount || 0)) || 0).toFixed(3);
+      case 'currency': return b.currency || 'KWD';
+      case 'payment_number': return b.payment_number || String(raw.payment_number || '—');
+      case 'customer_name': return b.customer_name || '—';
+      case 'customer_phone': return b.customer_phone || '—';
+      case 'created_at': return b.created_at ? formatDateTime(b.created_at) : '—';
+      case 'booking_id': return b.id;
+      default: return '—';
+    }
+  };
+
+  const handleGenerateExport = () => {
+    const activeFields = BOOKING_EXPORT_FIELDS.filter((f) => selectedFieldIds.has(f.id));
+    if (activeFields.length === 0) return;
+
+    const targetRows =
+      exportScope === 'selected' && selectedBookings.length > 0
+        ? selectedBookings
+        : filtered;
+    if (targetRows.length === 0) return;
+
+    const nowStr = new Date().toISOString().slice(0, 10);
+
+    if (exportFormat === 'csv') {
+      const esc = (v: unknown) => {
+        const s = String(v ?? '');
+        return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+      };
+      const lines = [
+        activeFields.map((f) => esc(f.label)).join(','),
+        ...targetRows.map((b) => activeFields.map((f) => esc(getBookingFieldValue(b, f.id))).join(',')),
+      ];
+      const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.setAttribute('href', url);
+      link.setAttribute('download', `ushspa_bookings_export_${nowStr}.csv`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    } else {
+      const escXml = (s: string) =>
+        s
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&apos;');
+
+      const headerXml = activeFields
+        .map((f) => `<Cell ss:StyleID="Header"><Data ss:Type="String">${escXml(f.label)}</Data></Cell>`)
+        .join('');
+
+      const rowsXml = targetRows
+        .map((b) => {
+          const cells = activeFields
+            .map((f) => {
+              const val = getBookingFieldValue(b, f.id);
+              const isNum = Boolean(f.numeric) && /^-?\d+(\.\d+)?$/.test(val);
+              const type = isNum ? 'Number' : 'String';
+              const style = isNum ? 'Number' : 'Data';
+              return `<Cell ss:StyleID="${style}"><Data ss:Type="${type}">${escXml(val)}</Data></Cell>`;
+            })
+            .join('');
+          return `<Row>${cells}</Row>`;
+        })
+        .join('\n');
+
+      const xmlContent = `<?xml version="1.0" encoding="UTF-8"?>
+<?mso-application progid="Excel.Sheet"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+ xmlns:o="urn:schemas-microsoft-com:office:office"
+ xmlns:x="urn:schemas-microsoft-com:office:excel"
+ xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+ <Styles>
+  <Style ss:ID="Default" ss:Name="Normal">
+   <Alignment ss:Vertical="Center"/>
+   <Font ss:FontName="Calibri" ss:Size="10" ss:Color="#1F2937"/>
+  </Style>
+  <Style ss:ID="Header">
+   <Alignment ss:Horizontal="Left" ss:Vertical="Center" ss:WrapText="1"/>
+   <Borders>
+    <Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="2" ss:Color="#111827"/>
+   </Borders>
+   <Font ss:FontName="Calibri" ss:Size="10" ss:Bold="1" ss:Color="#FFFFFF"/>
+   <Interior ss:Color="#1E293B" ss:Pattern="Solid"/>
+  </Style>
+  <Style ss:ID="Data">
+   <Alignment ss:Vertical="Center"/>
+   <Borders>
+    <Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#E2E8F0"/>
+   </Borders>
+  </Style>
+  <Style ss:ID="Number">
+   <Alignment ss:Horizontal="Right" ss:Vertical="Center"/>
+   <Borders>
+    <Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#E2E8F0"/>
+   </Borders>
+   <NumberFormat ss:Format="#,##0.000"/>
+  </Style>
+ </Styles>
+ <Worksheet ss:Name="Bookings">
+  <Table>
+   ${activeFields.map(() => '<Column ss:AutoFitWidth="1" ss:Width="135"/>').join('\n   ')}
+   <Row ss:Height="24">${headerXml}</Row>
+   ${rowsXml}
+  </Table>
+ </Worksheet>
+</Workbook>`;
+
+      const blob = new Blob([xmlContent], { type: 'application/vnd.ms-excel;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.setAttribute('href', url);
+      link.setAttribute('download', `ushspa_bookings_export_${nowStr}.xls`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    }
+
+    setExportModalOpen(false);
+  };
+
+  // ── Silent Batch Status Update (no SMS/messages sent to customers) ──
+  const handleConfirmBatchStatus = async () => {
+    const ids = selectedBookings.map((b) => b.id);
+    if (ids.length === 0) return;
+    setBatchSubmitting(true);
+    setBatchFeedback(null);
+    try {
+      const res = await authedFetch('/booknpay/api/v1/bookings/batch-status/', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          booking_ids: ids,
+          status: batchTargetStatus,
+          reason: batchStatusReason.trim() || undefined,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.detail?.message ?? json?.detail ?? json?.message ?? `Failed (${res.status})`);
+      }
+      const updatedCount = Number(json?.updated_count ?? ids.length);
+      setBatchStatusModalOpen(false);
+      setBatchStatusReason('');
+      clearSelection();
+      setBatchFeedback({
+        type: 'success',
+        message: `Updated ${updatedCount} booking${updatedCount !== 1 ? 's' : ''} to "${batchTargetStatus.replace(/_/g, ' ')}" silently (no customer messages sent).`,
+      });
+      refetch();
+    } catch (e) {
+      setBatchFeedback({
+        type: 'error',
+        message: e instanceof Error ? e.message : 'Failed to batch update booking statuses',
+      });
+    } finally {
+      setBatchSubmitting(false);
+    }
+  };
+
+  // ── Silent Batch Delete (no SMS/messages sent to customers) ──
+  const handleConfirmBatchDelete = async () => {
+    const ids = selectedBookings.map((b) => b.id);
+    if (ids.length === 0) return;
+    setBatchSubmitting(true);
+    setBatchFeedback(null);
+    try {
+      const res = await authedFetch('/booknpay/api/v1/bookings/batch-delete/', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ booking_ids: ids }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.detail?.message ?? json?.detail ?? json?.message ?? `Failed (${res.status})`);
+      }
+      const deletedCount = Number(json?.deleted_count ?? ids.length);
+      setBatchDeleteModalOpen(false);
+      clearSelection();
+      setBatchFeedback({
+        type: 'success',
+        message: `Deleted ${deletedCount} booking${deletedCount !== 1 ? 's' : ''} silently (no customer messages sent).`,
+      });
+      refetch();
+    } catch (e) {
+      setBatchFeedback({
+        type: 'error',
+        message: e instanceof Error ? e.message : 'Failed to batch delete bookings',
+      });
+    } finally {
+      setBatchSubmitting(false);
+    }
+  };
+
   return (
     <DashboardShell>
       <PageHeader title="Booking List" subtitle={loading ? 'Loading…' : `${filtered.length} bookings on this page`} />
@@ -309,6 +669,17 @@ export default function BookingListPage() {
           title="Refresh"
         >
           <RefreshCw className={cn('h-4 w-4', loading && 'animate-spin')} />
+        </button>
+
+        {/* Export button */}
+        <button
+          type="button"
+          onClick={() => openExportModal()}
+          disabled={filtered.length === 0}
+          className="flex h-10 items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3.5 text-sm font-bold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-40 transition cursor-pointer"
+        >
+          <FileSpreadsheet className="h-4 w-4" />
+          <span>{selectedBookings.length > 0 ? `Export (${selectedBookings.length})` : 'Export'}</span>
         </button>
 
         {/* Sales Reports dropdown */}
@@ -429,6 +800,91 @@ export default function BookingListPage() {
         }}
       />
 
+      {/* Batch Feedback Banner */}
+      {batchFeedback && (
+        <div
+          className={cn(
+            'mb-4 flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs font-semibold',
+            batchFeedback.type === 'success'
+              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+              : 'border-destructive/30 bg-destructive/10 text-destructive',
+          )}
+        >
+          <span>{batchFeedback.message}</span>
+          <button
+            type="button"
+            onClick={() => setBatchFeedback(null)}
+            className="opacity-70 hover:opacity-100 cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Selection Action Bar */}
+      {selectedBookings.length > 0 && (
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-primary/30 bg-primary/5 px-4 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="font-bold text-foreground">
+              {selectedBookings.length.toLocaleString()} selected
+            </span>
+            {selectedBookings.length < filtered.length && (
+              <button
+                type="button"
+                onClick={selectAllOnPage}
+                className="font-semibold text-primary hover:underline cursor-pointer"
+              >
+                Select all {filtered.length} on page
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={clearSelection}
+              className="font-semibold text-muted-foreground hover:text-foreground cursor-pointer"
+            >
+              Clear selection
+            </button>
+            <span className="hidden md:inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">
+              <BellOff className="h-3 w-3" />
+              Silent batch actions (no customer SMS)
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => openExportModal('selected')}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white shadow-xs transition cursor-pointer"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5" />
+              <span>Export ({selectedBookings.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setBatchFeedback(null);
+                setBatchStatusModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-primary hover:opacity-95 px-3 py-1.5 text-xs font-bold text-primary-foreground shadow-xs transition cursor-pointer"
+            >
+              <Edit3 className="h-3.5 w-3.5" />
+              <span>Update Status</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setBatchFeedback(null);
+                setBatchDeleteModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-destructive hover:opacity-95 px-3 py-1.5 text-xs font-bold text-destructive-foreground shadow-xs transition cursor-pointer"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>Delete</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Skeleton */}
       {loading && (
         <div className={cn(viewMode === 'grid' ? 'grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3' : 'space-y-2')}>
@@ -450,10 +906,24 @@ export default function BookingListPage() {
       {/* ── GRID VIEW ── */}
       {!loading && filtered.length > 0 && viewMode === 'grid' && (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          {filtered.map((b) => (
+          {filtered.map((b) => {
+            const isSelected = selectedIds.has(b.id);
+            return (
             <div key={b.id} onClick={() => setSelectedBooking(b)}
-              className="group rounded-2xl border border-border/50 bg-card p-4 shadow-sm transition hover:border-primary/40 hover:shadow-md cursor-pointer animate-fade-in-up">
+              className={cn(
+                'group rounded-2xl border border-border/50 bg-card p-4 shadow-sm transition hover:border-primary/40 hover:shadow-md cursor-pointer animate-fade-in-up',
+                isSelected && 'border-primary/60 bg-primary/5 ring-1 ring-primary/30',
+              )}>
               <div className="flex items-center gap-3 mb-3">
+                <div onClick={(e) => e.stopPropagation()} className="shrink-0">
+                  <input
+                    type="checkbox"
+                    aria-label={`Select booking ${b.booking_number || b.id}`}
+                    checked={isSelected}
+                    onChange={() => toggleRowSelection(b.id)}
+                    className="h-4 w-4 rounded border-border accent-primary cursor-pointer align-middle"
+                  />
+                </div>
                 <CustomerAvatar name={b.customer_name} />
                 <div className="min-w-0 flex-1">
                   <p className="font-bold text-sm truncate">{b.customer_name}</p>
@@ -498,25 +968,39 @@ export default function BookingListPage() {
                 <p className="font-bold text-sm text-primary">{parseFloat(b.total_amount).toFixed(3)} <span className="text-[11px] font-normal text-muted-foreground">{b.currency}</span></p>
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
-      {/* ── LIST VIEW ── */}
       {/* ── LIST VIEW ── */}
       {!loading && filtered.length > 0 && viewMode === 'list' && (
         <>
           {/* Mobile view: Beautiful responsive cards */}
           <div className="block sm:hidden space-y-3">
-            {filtered.map((b) => (
+            {filtered.map((b) => {
+              const isSelected = selectedIds.has(b.id);
+              return (
               <div
                 key={b.id}
                 onClick={() => setSelectedBooking(b)}
-                className="group rounded-2xl border border-border/60 bg-card p-4 shadow-xs transition-all active:scale-[0.99] hover:border-primary/40 hover:shadow-md cursor-pointer"
+                className={cn(
+                  'group rounded-2xl border border-border/60 bg-card p-4 shadow-xs transition-all active:scale-[0.99] hover:border-primary/40 hover:shadow-md cursor-pointer',
+                  isSelected && 'border-primary/60 bg-primary/5 ring-1 ring-primary/30',
+                )}
               >
                 {/* Header: Avatar, Name, Booking #, Status */}
                 <div className="flex items-start justify-between gap-2.5 mb-2.5">
                   <div className="flex items-center gap-2.5 min-w-0">
+                    <div onClick={(e) => e.stopPropagation()} className="shrink-0">
+                      <input
+                        type="checkbox"
+                        aria-label={`Select booking ${b.booking_number || b.id}`}
+                        checked={isSelected}
+                        onChange={() => toggleRowSelection(b.id)}
+                        className="h-4 w-4 rounded border-border accent-primary cursor-pointer align-middle"
+                      />
+                    </div>
                     <CustomerAvatar name={b.customer_name} size="sm" />
                     <div className="min-w-0">
                       <p className="font-bold text-sm text-foreground truncate">{b.customer_name}</p>
@@ -600,14 +1084,27 @@ export default function BookingListPage() {
                   </div>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
 
           {/* Desktop/Tablet view: Table with clean horizontal scrolling on smaller screens */}
           <div className="hidden sm:block overflow-x-auto rounded-2xl border border-border/60 bg-card shadow-sm scrollbar-thin">
-            <table className="w-full min-w-[780px] text-sm">
+            <table className="w-full min-w-[820px] text-sm">
               <thead>
                 <tr className="border-b border-border/50 bg-muted/40">
+                  <th className="w-10 pl-4 pr-2 py-3 text-center">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all bookings on this page"
+                      checked={isAllPageSelected}
+                      ref={(el) => {
+                        if (el) el.indeterminate = isSomePageSelected;
+                      }}
+                      onChange={togglePageSelection}
+                      className="h-4 w-4 rounded border-border accent-primary cursor-pointer align-middle"
+                    />
+                  </th>
                   <th className="px-4 py-3 text-left text-xs font-semibold text-muted-foreground">Customer</th>
                   <th className="px-4 py-3 text-left text-xs font-semibold text-muted-foreground">Service</th>
                   <th className="px-4 py-3 text-left text-xs font-semibold text-muted-foreground">Branch / Therapist</th>
@@ -619,9 +1116,24 @@ export default function BookingListPage() {
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((b, i) => (
+                {filtered.map((b, i) => {
+                  const isSelected = selectedIds.has(b.id);
+                  return (
                   <tr key={b.id} onClick={() => setSelectedBooking(b)}
-                    className={cn('border-b border-border/30 transition hover:bg-primary/5 cursor-pointer', i % 2 !== 0 && 'bg-muted/10')}>
+                    className={cn(
+                      'border-b border-border/30 transition hover:bg-primary/5 cursor-pointer',
+                      i % 2 !== 0 && !isSelected && 'bg-muted/10',
+                      isSelected && 'bg-primary/10',
+                    )}>
+                    <td className="w-10 pl-4 pr-2 py-3 text-center" onClick={(e) => e.stopPropagation()}>
+                      <input
+                        type="checkbox"
+                        aria-label={`Select booking ${b.booking_number || b.id}`}
+                        checked={isSelected}
+                        onChange={() => toggleRowSelection(b.id)}
+                        className="h-4 w-4 rounded border-border accent-primary cursor-pointer align-middle"
+                      />
+                    </td>
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-2.5">
                         <CustomerAvatar name={b.customer_name} size="sm" />
@@ -692,7 +1204,8 @@ export default function BookingListPage() {
                       <p className="text-[11px] text-muted-foreground">{b.currency}</p>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -843,6 +1356,417 @@ export default function BookingListPage() {
             >
               <ChevronsRight className="h-4 w-4" />
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* ── Export Bookings Modal (XLSX / CSV + Column Picker) ── */}
+      {exportModalOpen && (() => {
+        const targetCount =
+          exportScope === 'selected' && selectedBookings.length > 0
+            ? selectedBookings.length
+            : filtered.length;
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-xs p-4"
+            onClick={() => setExportModalOpen(false)}
+          >
+            <div
+              className="w-full max-w-2xl max-h-[90vh] flex flex-col rounded-3xl border border-border bg-card shadow-2xl overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between border-b border-border/50 px-6 py-4 bg-muted/20 shrink-0">
+                <div className="flex items-center gap-3">
+                  <div className="grid h-10 w-10 place-items-center rounded-2xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                    <FileSpreadsheet className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-foreground">Export Bookings</h3>
+                    <p className="text-xs text-muted-foreground mt-0.5">
+                      Export {targetCount.toLocaleString()} booking{targetCount !== 1 ? 's' : ''} with custom columns
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setExportModalOpen(false)}
+                  className="grid h-8 w-8 place-items-center rounded-xl text-muted-foreground hover:bg-muted hover:text-foreground transition cursor-pointer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-6 space-y-6">
+                {selectedBookings.length > 0 && selectedBookings.length < filtered.length && (
+                  <div className="space-y-2">
+                    <label className="text-xs font-bold uppercase tracking-wider text-muted-foreground block">
+                      Export Scope
+                    </label>
+                    <div className="grid grid-cols-2 gap-2 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setExportScope('selected')}
+                        className={cn(
+                          'flex items-center justify-between p-2.5 rounded-xl border font-semibold transition cursor-pointer',
+                          exportScope === 'selected'
+                            ? 'border-primary bg-primary/10 text-primary'
+                            : 'border-border bg-card text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        <span>Selected Bookings</span>
+                        <span className="font-mono font-bold text-foreground">{selectedBookings.length}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setExportScope('all')}
+                        className={cn(
+                          'flex items-center justify-between p-2.5 rounded-xl border font-semibold transition cursor-pointer',
+                          exportScope === 'all'
+                            ? 'border-primary bg-primary/10 text-primary'
+                            : 'border-border bg-card text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        <span>All Shown Bookings</span>
+                        <span className="font-mono font-bold text-foreground">{filtered.length}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-2">
+                  <label className="text-xs font-bold uppercase tracking-wider text-muted-foreground block">
+                    1. Choose File Format
+                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setExportFormat('xlsx')}
+                      className={cn(
+                        'flex flex-col items-start p-3.5 rounded-2xl border text-left transition cursor-pointer',
+                        exportFormat === 'xlsx'
+                          ? 'border-emerald-500/80 bg-emerald-500/10 ring-1 ring-emerald-500/30'
+                          : 'border-border bg-card hover:bg-muted/40',
+                      )}
+                    >
+                      <div className="flex items-center justify-between w-full mb-1.5">
+                        <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                          <FileSpreadsheet className="h-4 w-4" />
+                        </div>
+                        {exportFormat === 'xlsx' && <span className="h-2 w-2 rounded-full bg-emerald-500" />}
+                      </div>
+                      <span className="font-bold text-xs text-foreground">Excel Workbook</span>
+                      <span className="text-[10px] text-muted-foreground mt-0.5">Formatted spreadsheet (.xlsx / .xls)</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setExportFormat('csv')}
+                      className={cn(
+                        'flex flex-col items-start p-3.5 rounded-2xl border text-left transition cursor-pointer',
+                        exportFormat === 'csv'
+                          ? 'border-blue-500/80 bg-blue-500/10 ring-1 ring-blue-500/30'
+                          : 'border-border bg-card hover:bg-muted/40',
+                      )}
+                    >
+                      <div className="flex items-center justify-between w-full mb-1.5">
+                        <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-blue-500/15 text-blue-600 dark:text-blue-400">
+                          <FileText className="h-4 w-4" />
+                        </div>
+                        {exportFormat === 'csv' && <span className="h-2 w-2 rounded-full bg-blue-500" />}
+                      </div>
+                      <span className="font-bold text-xs text-foreground">CSV Table</span>
+                      <span className="text-[10px] text-muted-foreground mt-0.5">UTF-8 comma-separated (.csv)</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between flex-wrap gap-2">
+                    <div>
+                      <label className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                        2. Select Columns
+                      </label>
+                      <p className="text-[11px] text-muted-foreground mt-0.5">
+                        <strong className="text-foreground">{selectedFieldIds.size}</strong> of {BOOKING_EXPORT_FIELDS.length} columns selected
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedFieldIds(new Set(BOOKING_EXPORT_FIELDS.map((f) => f.id)))}
+                        className="text-xs font-semibold text-primary hover:underline cursor-pointer"
+                      >
+                        Select All
+                      </button>
+                      <span className="text-muted-foreground/40">•</span>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedFieldIds(new Set())}
+                        className="text-xs font-semibold text-muted-foreground hover:text-foreground cursor-pointer"
+                      >
+                        Deselect All
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {BOOKING_FIELD_CATEGORIES.map((cat) => {
+                      const catFields = BOOKING_EXPORT_FIELDS.filter((f) => f.category === cat);
+                      const count = catFields.filter((f) => selectedFieldIds.has(f.id)).length;
+                      const isAll = count === catFields.length;
+                      return (
+                        <button
+                          key={cat}
+                          type="button"
+                          onClick={() => handleToggleFieldCategory(cat)}
+                          className={cn(
+                            'inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-xs font-semibold border transition cursor-pointer',
+                            isAll
+                              ? 'bg-primary/10 border-primary/40 text-primary'
+                              : count > 0
+                              ? 'bg-muted border-border text-foreground'
+                              : 'bg-background border-border/60 text-muted-foreground hover:bg-muted/40',
+                          )}
+                        >
+                          <span>{cat}</span>
+                          <span className="text-[10px] px-1 rounded-md bg-background/80 font-mono font-bold">
+                            {count}/{catFields.length}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-[280px] overflow-y-auto p-2 border border-border/50 rounded-2xl bg-muted/10">
+                    {BOOKING_EXPORT_FIELDS.map((field) => {
+                      const isChecked = selectedFieldIds.has(field.id);
+                      return (
+                        <label
+                          key={field.id}
+                          className={cn(
+                            'flex items-center gap-2.5 rounded-xl border px-3 py-2 text-xs cursor-pointer transition select-none',
+                            isChecked
+                              ? 'border-primary/40 bg-primary/5 text-foreground font-semibold'
+                              : 'border-border/50 bg-card text-muted-foreground hover:text-foreground hover:bg-muted/40',
+                          )}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => handleToggleField(field.id)}
+                            className="h-4 w-4 rounded border-border accent-primary cursor-pointer shrink-0"
+                          />
+                          <span className="truncate flex-1">{field.label}</span>
+                          <span className="text-[10px] text-muted-foreground/80 shrink-0">{field.category}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between border-t border-border/40 bg-muted/20 px-6 py-4 shrink-0">
+                <span className="text-xs text-muted-foreground">
+                  {selectedFieldIds.size === 0
+                    ? 'Select at least 1 column'
+                    : `${targetCount.toLocaleString()} row${targetCount !== 1 ? 's' : ''} · ${selectedFieldIds.size} col${selectedFieldIds.size !== 1 ? 's' : ''}`}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setExportModalOpen(false)}
+                    className="rounded-xl border border-border bg-card px-4 py-2 text-xs font-semibold text-foreground hover:bg-muted cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedFieldIds.size === 0 || targetCount === 0}
+                    onClick={handleGenerateExport}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 px-5 py-2 text-xs font-bold text-white shadow-xs transition cursor-pointer"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Export {exportFormat.toUpperCase()}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ── Silent Batch Status Update Modal ── */}
+      {batchStatusModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-xs p-4"
+          onClick={() => !batchSubmitting && setBatchStatusModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-3xl border border-border bg-card shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-border/50 px-5 py-4 bg-muted/20">
+              <div className="flex items-center gap-2.5">
+                <div className="grid h-9 w-9 place-items-center rounded-xl bg-primary/15 text-primary">
+                  <Edit3 className="h-4 w-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-foreground">Batch Update Status</h3>
+                  <p className="text-xs text-muted-foreground">
+                    {selectedBookings.length} booking{selectedBookings.length !== 1 ? 's' : ''} selected
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={batchSubmitting}
+                onClick={() => setBatchStatusModalOpen(false)}
+                className="grid h-8 w-8 place-items-center rounded-xl text-muted-foreground hover:bg-muted cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs">
+              <div className="flex items-start gap-2.5 rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 text-sky-700 dark:text-sky-300">
+                <BellOff className="h-4 w-4 shrink-0 mt-0.5" />
+                <p>
+                  <strong>Silent update:</strong> No SMS, WhatsApp, or email notifications will be sent to customers.
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="font-bold text-foreground uppercase tracking-wider text-[11px] block">
+                  New Status
+                </label>
+                <select
+                  value={batchTargetStatus}
+                  onChange={(e) => setBatchTargetStatus(e.target.value)}
+                  disabled={batchSubmitting}
+                  className="h-10 w-full rounded-xl border border-border bg-background px-3 text-sm font-semibold text-foreground outline-none focus:border-primary"
+                >
+                  {BATCH_STATUS_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>{opt.label}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="font-bold text-foreground uppercase tracking-wider text-[11px] block">
+                  Note / Reason (Optional)
+                </label>
+                <input
+                  value={batchStatusReason}
+                  onChange={(e) => setBatchStatusReason(e.target.value)}
+                  disabled={batchSubmitting}
+                  placeholder="e.g. End-of-day status cleanup"
+                  className="h-10 w-full rounded-xl border border-border bg-background px-3 text-xs text-foreground outline-none focus:border-primary"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-border/50 bg-muted/20 px-5 py-3.5">
+              <button
+                type="button"
+                disabled={batchSubmitting}
+                onClick={() => setBatchStatusModalOpen(false)}
+                className="rounded-xl border border-border bg-card px-4 py-2 text-xs font-semibold text-foreground hover:bg-muted cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={batchSubmitting || selectedBookings.length === 0}
+                onClick={() => void handleConfirmBatchStatus()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-primary px-5 py-2 text-xs font-bold text-primary-foreground shadow-xs hover:opacity-95 disabled:opacity-50 cursor-pointer"
+              >
+                {batchSubmitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>Update {selectedBookings.length} Booking{selectedBookings.length !== 1 ? 's' : ''}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── Silent Batch Delete Confirmation Modal ── */}
+      {batchDeleteModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-xs p-4"
+          onClick={() => !batchSubmitting && setBatchDeleteModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-3xl border border-border bg-card shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-border/50 px-5 py-4 bg-destructive/5">
+              <div className="flex items-center gap-2.5">
+                <div className="grid h-9 w-9 place-items-center rounded-xl bg-destructive/15 text-destructive">
+                  <Trash2 className="h-4 w-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-foreground">Delete Selected Bookings</h3>
+                  <p className="text-xs text-muted-foreground">
+                    {selectedBookings.length} booking{selectedBookings.length !== 1 ? 's' : ''} will be permanently removed
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={batchSubmitting}
+                onClick={() => setBatchDeleteModalOpen(false)}
+                className="grid h-8 w-8 place-items-center rounded-xl text-muted-foreground hover:bg-muted cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3.5 text-xs">
+              <div className="flex items-start gap-2.5 rounded-xl border border-destructive/30 bg-destructive/10 p-3 text-destructive">
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                <p>
+                  This action permanently deletes the selected booking records and cannot be undone.
+                </p>
+              </div>
+              <div className="flex items-start gap-2.5 rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 text-sky-700 dark:text-sky-300">
+                <BellOff className="h-4 w-4 shrink-0 mt-0.5" />
+                <p>
+                  <strong>Silent delete:</strong> No SMS, WhatsApp, or email notifications will be sent to customers.
+                </p>
+              </div>
+              <div className="rounded-xl border border-border/60 bg-muted/20 p-3 max-h-32 overflow-y-auto space-y-1">
+                {selectedBookings.slice(0, 10).map((b) => (
+                  <div key={b.id} className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="font-mono font-bold text-primary">{b.booking_number || b.id.slice(0, 8)}</span>
+                    <span className="truncate text-muted-foreground">{b.customer_name}</span>
+                  </div>
+                ))}
+                {selectedBookings.length > 10 && (
+                  <p className="text-[11px] text-muted-foreground pt-1">
+                    +{selectedBookings.length - 10} more booking{selectedBookings.length - 10 !== 1 ? 's' : ''}…
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-border/50 bg-muted/20 px-5 py-3.5">
+              <button
+                type="button"
+                disabled={batchSubmitting}
+                onClick={() => setBatchDeleteModalOpen(false)}
+                className="rounded-xl border border-border bg-card px-4 py-2 text-xs font-semibold text-foreground hover:bg-muted cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={batchSubmitting || selectedBookings.length === 0}
+                onClick={() => void handleConfirmBatchDelete()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-destructive px-5 py-2 text-xs font-bold text-destructive-foreground shadow-xs hover:opacity-95 disabled:opacity-50 cursor-pointer"
+              >
+                {batchSubmitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>Delete {selectedBookings.length} Booking{selectedBookings.length !== 1 ? 's' : ''}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

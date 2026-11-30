@@ -144,6 +144,7 @@ interface DraggedBookingData {
   arrangementType?: string;
   isCoupleRoom: boolean;
   originalTimeSlot: string;
+  isCompleted?: boolean;
   sessions?: any[];
   rawBooking?: any;
 }
@@ -2196,7 +2197,10 @@ export default function TherapistSchedulePage() {
     }
 
     // 3. Therapist availability check across the entire duration
-    const startMin = slotToMinutes(targetTimeSlot);
+    // For admin reassigning a completed booking, keep the original time and only block
+    // if the target therapist has another booking, break, or leave during that window.
+    const effectiveTimeSlot = bookingData.isCompleted ? bookingData.originalTimeSlot : targetTimeSlot;
+    const startMin = slotToMinutes(effectiveTimeSlot);
     const dur = bookingData.durationMinutes > 0 ? bookingData.durationMinutes : grid.slot_duration_minutes;
     const endMin = startMin + dur;
 
@@ -2204,17 +2208,19 @@ export default function TherapistSchedulePage() {
       const slotLabel = minutesToSlotLabel(m);
       const slot = schedule[targetTherapist.id]?.[slotLabel];
       if (!slot) {
+        if (bookingData.isCompleted && isAdmin) continue;
         return { isValid: false, reason: `${targetTherapist.name} is unavailable at ${slotLabel}` };
       }
       const isSelfBooking = slot.reference && slot.reference === bookingData.bookingId;
       if (!isSelfBooking && slot.status !== 'available') {
+        if (bookingData.isCompleted && isAdmin && slot.status === 'unavailable') continue;
         const reasonLabel = slot.status === 'break_time' ? 'on break' : slot.status === 'on_leave' ? 'on leave' : 'busy';
         return { isValid: false, reason: `${targetTherapist.name} is ${reasonLabel} at ${slotLabel}` };
       }
     }
 
     return { isValid: true };
-  }, [schedule, grid.slot_duration_minutes]);
+  }, [schedule, grid.slot_duration_minutes, isAdmin]);
 
   // Execute booking reassignment on drop
   const handleDropBooking = useCallback(async (
@@ -2264,7 +2270,7 @@ export default function TherapistSchedulePage() {
               therapist_name: targetTherapist.name,
               name: targetTherapist.name,
             };
-            if (targetTimeSlot !== bookingData.originalTimeSlot) {
+            if (!bookingData.isCompleted && targetTimeSlot !== bookingData.originalTimeSlot) {
               const window = buildAppointmentWindow(selectedDate, toHHMM(targetTimeSlot), bookingData.durationMinutes);
               sObj.appointment_start = window.appointment_start;
               sObj.appointment_end = window.appointment_end;
@@ -2317,7 +2323,7 @@ export default function TherapistSchedulePage() {
             therapist_name: targetTherapist.name,
             name: targetTherapist.name,
           };
-          if (targetTimeSlot !== bookingData.originalTimeSlot) {
+          if (!bookingData.isCompleted && targetTimeSlot !== bookingData.originalTimeSlot) {
             const window = buildAppointmentWindow(selectedDate, toHHMM(targetTimeSlot), bookingData.durationMinutes);
             payload.appointment_start = window.appointment_start;
             payload.appointment_end = window.appointment_end;
@@ -3249,7 +3255,7 @@ export default function TherapistSchedulePage() {
                             )}
                             <SlotCell
                               slot={slot}
-                              isDraggable={isBreak || (!isSlotCompleted && isBooked)}
+                              isDraggable={isBreak || ((!isSlotCompleted || isAdmin) && isBooked)}
                               isDragging={isThisSlotDragging}
                               isSelected={isSlotSelected}
                               onDragStart={(e) => {
@@ -3263,7 +3269,7 @@ export default function TherapistSchedulePage() {
                                   });
                                   e.dataTransfer.setData('text/plain', t.id);
                                   e.dataTransfer.effectAllowed = 'move';
-                                } else if (isBooked && !isSlotCompleted) {
+                                } else if (isBooked && (!isSlotCompleted || isAdmin)) {
                                   const bookingId = slot.bookingId || slot.reference || '';
                                   if (!bookingId) return;
 
@@ -3289,6 +3295,7 @@ export default function TherapistSchedulePage() {
                                     arrangementType: slot.arrangementType,
                                     isCoupleRoom: isCouple,
                                     originalTimeSlot: time,
+                                    isCompleted: isSlotCompleted,
                                     sessions: slot.sessions,
                                     rawBooking: slot.rawBooking,
                                   });
@@ -3297,11 +3304,11 @@ export default function TherapistSchedulePage() {
                                 }
                               }}
                               onTouchStart={(e) => {
-                                if (!(isBreak || (!isSlotCompleted && isBooked))) return;
+                                if (!(isBreak || ((!isSlotCompleted || isAdmin) && isBooked))) return;
                                 if (isBreak) {
                                   const dur = getBreakDurationMinutes(slot);
                                   handleBreakTouchStart(e, t.id, t.name, time, dur);
-                                } else if (isBooked && !isSlotCompleted) {
+                                } else if (isBooked && (!isSlotCompleted || isAdmin)) {
                                   const bookingId = slot.bookingId || slot.reference || '';
                                   if (!bookingId) return;
                                   const durMin = slot.durationMinutes || getBreakDurationMinutes(slot);
@@ -3324,6 +3331,7 @@ export default function TherapistSchedulePage() {
                                     arrangementType: slot.arrangementType,
                                     isCoupleRoom: isCouple,
                                     originalTimeSlot: time,
+                                    isCompleted: isSlotCompleted,
                                     sessions: slot.sessions,
                                     rawBooking: slot.rawBooking,
                                   });
