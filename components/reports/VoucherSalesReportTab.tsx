@@ -6,6 +6,7 @@ import {
   CheckCircle2, CreditCard, Wallet, Link2, Gift, Package, Scissors,
   ChevronLeft, ChevronRight, Loader2, AlertCircle, Check, RotateCcw,
   User, Phone, MessageSquare, Copy, MapPin, Clock, Receipt,
+  FileSpreadsheet, FileText,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { authedFetch } from '@/lib/authedFetch';
@@ -341,6 +342,58 @@ const PAYMENT_PROVIDER_OPTIONS: { key: PaymentProviderKey; label: string }[] = [
   { key: 'knet_pos', label: 'KNET POS' },
 ];
 
+type ExportReportFormat = 'xlsx' | 'csv';
+type ReportFieldCategory = 'General' | 'Service' | 'Financial' | 'Parties' | 'Audit';
+
+interface VoucherReportField {
+  id: string;
+  label: string;
+  category: ReportFieldCategory;
+  defaultSelected: boolean;
+  isNumeric?: boolean;
+}
+
+const VOUCHER_REPORT_FIELDS: VoucherReportField[] = [
+  // General
+  { id: 'voucher_number',   label: 'Voucher Number',        category: 'General',   defaultSelected: true },
+  { id: 'secret_code',      label: 'Voucher Code (Secret)', category: 'General',   defaultSelected: true },
+  { id: 'status',           label: 'Status',                category: 'General',   defaultSelected: true },
+  { id: 'category',         label: 'Gift Category',         category: 'General',   defaultSelected: true },
+  { id: 'delivery_status',  label: 'Delivery Status',       category: 'General',   defaultSelected: false },
+  // Service
+  { id: 'branch_name',      label: 'Branch Name',           category: 'Service',   defaultSelected: true },
+  { id: 'arrangement_name', label: 'Room / Arrangement',    category: 'Service',   defaultSelected: false },
+  { id: 'product_name',     label: 'Product Name',          category: 'Service',   defaultSelected: true },
+  { id: 'service_names',    label: 'Service Names',         category: 'Service',   defaultSelected: true },
+  { id: 'addons',           label: 'Add-ons',               category: 'Service',   defaultSelected: false },
+  { id: 'total_duration',   label: 'Duration (min)',        category: 'Service',   defaultSelected: false, isNumeric: true },
+  { id: 'extra_time',       label: 'Extra Time (min)',      category: 'Service',   defaultSelected: false, isNumeric: true },
+  // Financial
+  { id: 'product_price',    label: 'Product Price (KWD)',   category: 'Financial', defaultSelected: true,  isNumeric: true },
+  { id: 'service_price',    label: 'Service Price (KWD)',   category: 'Financial', defaultSelected: true,  isNumeric: true },
+  { id: 'discount',         label: 'Discount (KWD)',        category: 'Financial', defaultSelected: true,  isNumeric: true },
+  { id: 'total_price',      label: 'Total Price (KWD)',     category: 'Financial', defaultSelected: true,  isNumeric: true },
+  { id: 'currency',         label: 'Currency',              category: 'Financial', defaultSelected: false },
+  { id: 'payment_through',  label: 'Payment Through',       category: 'Financial', defaultSelected: true },
+  { id: 'payment_provider', label: 'Payment Provider',      category: 'Financial', defaultSelected: true },
+  { id: 'invoice_number',   label: 'Invoice Number',        category: 'Financial', defaultSelected: false },
+  { id: 'payment_number',   label: 'Payment Number',        category: 'Financial', defaultSelected: false },
+  // Parties
+  { id: 'sender_name',      label: 'Sender Name',           category: 'Parties',   defaultSelected: false },
+  { id: 'sender_phone',     label: 'Sender Phone',          category: 'Parties',   defaultSelected: false },
+  { id: 'recipient_name',   label: 'Recipient Name',        category: 'Parties',   defaultSelected: false },
+  { id: 'recipient_phone',  label: 'Recipient Phone',       category: 'Parties',   defaultSelected: false },
+  { id: 'referred_by',      label: 'Referred By',           category: 'Parties',   defaultSelected: true },
+  // Audit
+  { id: 'activation_date',  label: 'Activation Date',       category: 'Audit',     defaultSelected: true },
+  { id: 'created_at',       label: 'Created At',            category: 'Audit',     defaultSelected: false },
+  { id: 'redeemed_at',      label: 'Redeemed At',           category: 'Audit',     defaultSelected: false },
+  { id: 'expire_date',      label: 'Expire Date',           category: 'Audit',     defaultSelected: false },
+  { id: 'created_by',       label: 'Created By',            category: 'Audit',     defaultSelected: false },
+];
+
+const REPORT_FIELD_CATEGORIES: ReportFieldCategory[] = ['General', 'Service', 'Financial', 'Parties', 'Audit'];
+
 // ── Component ──────────────────────────────────────────────────────────────────
 
 export function VoucherSalesReportTab() {
@@ -354,6 +407,15 @@ export function VoucherSalesReportTab() {
   const [filterOpen, setFilterOpen] = useState(false);
   const [selectedVoucherId, setSelectedVoucherId] = useState<string | null>(null);
   const [copiedText, setCopiedText] = useState<string | null>(null);
+
+  // Row multiselect & report export modal state
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportFormat, setExportFormat] = useState<ExportReportFormat>('xlsx');
+  const [exportScope, setExportScope] = useState<'selected' | 'all'>('all');
+  const [selectedFieldIds, setSelectedFieldIds] = useState<Set<string>>(
+    () => new Set(VOUCHER_REPORT_FIELDS.filter((f) => f.defaultSelected).map((f) => f.id)),
+  );
 
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
@@ -425,16 +487,17 @@ export function VoucherSalesReportTab() {
 
   // Close active popup on Escape
   useEffect(() => {
-    if (!filterOpen && !selectedVoucherId) return;
+    if (!filterOpen && !selectedVoucherId && !exportModalOpen) return;
     const h = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (selectedVoucherId) setSelectedVoucherId(null);
+        if (exportModalOpen) setExportModalOpen(false);
+        else if (selectedVoucherId) setSelectedVoucherId(null);
         else if (filterOpen) setFilterOpen(false);
       }
     };
     window.addEventListener('keydown', h);
     return () => window.removeEventListener('keydown', h);
-  }, [filterOpen, selectedVoucherId]);
+  }, [filterOpen, selectedVoucherId, exportModalOpen]);
 
   // Distinct branch options (API branches + any found in vouchers)
   const branchChoices = useMemo(() => {
@@ -647,58 +710,229 @@ export function VoucherSalesReportTab() {
     });
   };
 
-  // CSV Export
-  const handleExportCsv = () => {
-    const headers = [
-      'Voucher Number',
-      'Voucher Code',
-      'Category',
-      'Activation Date',
-      'Branch Name',
-      'Product Name',
-      'Product Price (KWD)',
-      'Service Names',
-      'Service Price (KWD)',
-      'Total Price (KWD)',
-      'Status',
-      'Payment Through',
-      'Payment Provider',
-      'Referred By',
-    ];
-    const esc = (v: unknown) => {
-      const s = String(v ?? '');
-      return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-    };
-    const lines = [
-      headers.map(esc).join(','),
-      ...filteredRows.map((r) =>
-        [
-          r.voucherNumber,
-          r.secretCode || '—',
-          r.category === 'physical' ? 'Physical' : 'Digital',
-          fmtDateTime(r.activationRaw),
-          r.branchName,
-          r.productName,
-          kwd(r.productPrice),
-          r.serviceNames,
-          kwd(r.servicePrice),
-          kwd(r.totalPrice),
-          STATUS_META[r.status]?.label ?? r.status,
-          r.through.toUpperCase(),
-          r.provider,
-          r.referrer || 'Direct',
-        ]
-          .map(esc)
-          .join(','),
-      ),
-    ];
-    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `voucher-sales-report-${todayKw()}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+  // Row selection helpers (scoped to currently filtered rows)
+  const selectedFilteredRows = useMemo(
+    () => filteredRows.filter((r) => selectedIds.has(r.id)),
+    [filteredRows, selectedIds],
+  );
+  const pageIds = useMemo(() => paginatedRows.map((r) => r.id), [paginatedRows]);
+  const isAllPageSelected = pageIds.length > 0 && pageIds.every((id) => selectedIds.has(id));
+  const isSomePageSelected = pageIds.some((id) => selectedIds.has(id)) && !isAllPageSelected;
+
+  const toggleRowSelection = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const togglePageSelection = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (isAllPageSelected) {
+        pageIds.forEach((id) => next.delete(id));
+      } else {
+        pageIds.forEach((id) => next.add(id));
+      }
+      return next;
+    });
+  };
+
+  const selectAllFiltered = () => {
+    setSelectedIds(new Set(filteredRows.map((r) => r.id)));
+  };
+
+  const clearSelection = () => {
+    setSelectedIds(new Set());
+  };
+
+  const openExportModal = (preferredScope?: 'selected' | 'all') => {
+    const scopeToUse =
+      preferredScope ?? (selectedFilteredRows.length > 0 ? 'selected' : 'all');
+    setExportScope(scopeToUse);
+    setExportModalOpen(true);
+  };
+
+  const handleToggleField = (id: string) => {
+    setSelectedFieldIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleToggleFieldCategory = (cat: ReportFieldCategory) => {
+    const catFields = VOUCHER_REPORT_FIELDS.filter((f) => f.category === cat);
+    const allSelected = catFields.every((f) => selectedFieldIds.has(f.id));
+    setSelectedFieldIds((prev) => {
+      const next = new Set(prev);
+      if (allSelected) catFields.forEach((f) => next.delete(f.id));
+      else catFields.forEach((f) => next.add(f.id));
+      return next;
+    });
+  };
+
+  const getRowFieldValue = (r: (typeof enrichedRows)[number], fieldId: string): string => {
+    const v = r.raw;
+    const personName = (p?: PersonInfo | null, fallback?: string | null) =>
+      String(
+        p?.name ||
+          p?.full_name ||
+          [p?.first_name, p?.last_name].filter(Boolean).join(' ').trim() ||
+          fallback ||
+          '',
+      ).trim();
+    const personPhone = (p?: PersonInfo | null, fallback?: string | null) =>
+      String(p?.phone_number || p?.phone || fallback || '').trim();
+    switch (fieldId) {
+      case 'voucher_number':   return r.voucherNumber;
+      case 'secret_code':      return r.secretCode || '—';
+      case 'status':           return STATUS_META[r.status]?.label ?? r.status;
+      case 'category':         return r.category === 'physical' ? 'Physical' : 'Digital';
+      case 'delivery_status':  return String(v.delivery_status_label || v.delivery_status || '—');
+      case 'branch_name':      return r.branchName;
+      case 'arrangement_name': return String(v.service_arrangement_data?.arrangement_name || v.service_arrangement_data?.name || '—');
+      case 'product_name':     return r.productName;
+      case 'service_names':    return r.serviceNames;
+      case 'addons': {
+        const list = [
+          ...(Array.isArray(v.addons) ? v.addons : []),
+          ...(Array.isArray(v.services) ? v.services.flatMap((s) => (Array.isArray(s.addons) ? s.addons : [])) : []),
+        ];
+        const names = Array.from(new Set(list.map((a) => String(a?.name || '').trim()).filter(Boolean)));
+        return names.length > 0 ? names.join(', ') : '—';
+      }
+      case 'total_duration':   return String(Number(v.total_duration ?? 0) || 0);
+      case 'extra_time':       return String(Number(v.extra_time ?? 0) || 0);
+      case 'product_price':    return kwd(r.productPrice);
+      case 'service_price':    return kwd(r.servicePrice);
+      case 'discount':         return kwd(num(v.discount));
+      case 'total_price':      return kwd(r.totalPrice);
+      case 'currency':         return r.currency;
+      case 'payment_through':  return r.through ? r.through.toUpperCase() : '—';
+      case 'payment_provider': return r.provider === 'knet_pos' ? 'KNET POS' : r.provider === 'myfatoorah' ? 'MyFatoorah' : (r.provider || '—');
+      case 'invoice_number':   return String(v.invoice_number || v.payment_data?.invoice_number || v.payment_data?.data?.InvoiceId || '—');
+      case 'payment_number':   return String(v.payment_number || v.payment_data?.payment_number || '—');
+      case 'sender_name':      return personName(v.sender_data || v.sender_details, v.gift_from) || '—';
+      case 'sender_phone':     return personPhone(v.sender_data || v.sender_details) || '—';
+      case 'recipient_name':   return personName(v.recipient_data || v.recipient_details, v.gift_to) || '—';
+      case 'recipient_phone':  return personPhone(v.recipient_data || v.recipient_details, v.recipient_phone) || '—';
+      case 'referred_by':      return r.referrer || 'Direct';
+      case 'activation_date':  return fmtDateTime(r.activationRaw);
+      case 'created_at':       return fmtDateTime(v.created_at);
+      case 'redeemed_at':      return fmtDateTime(v.redeemed_at);
+      case 'expire_date':      return fmtDateTime(v.expire_date);
+      case 'created_by':       return String(v.created_by_name || v.created_by_user_data?.name || '—');
+      default:                 return '—';
+    }
+  };
+
+  const handleGenerateReport = () => {
+    const orderedFields = VOUCHER_REPORT_FIELDS.filter((f) => selectedFieldIds.has(f.id));
+    const targetRows = exportScope === 'selected' && selectedFilteredRows.length > 0 ? selectedFilteredRows : filteredRows;
+    if (orderedFields.length === 0 || targetRows.length === 0) return;
+
+    const nowStr = todayKw();
+    if (exportFormat === 'csv') {
+      const esc = (val: unknown) => {
+        const s = String(val ?? '');
+        return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+      };
+      const lines = [
+        orderedFields.map((f) => esc(f.label)).join(','),
+        ...targetRows.map((r) => orderedFields.map((f) => esc(getRowFieldValue(r, f.id))).join(',')),
+      ];
+      const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `ushspa_gift_vouchers_report_${nowStr}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } else {
+      const escapeXml = (str: string) =>
+        str
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&apos;');
+      const headerCells = orderedFields
+        .map((f) => `<Cell ss:StyleID="Header"><Data ss:Type="String">${escapeXml(f.label)}</Data></Cell>`)
+        .join('');
+      const rowNodes = targetRows
+        .map((r) => {
+          const cells = orderedFields
+            .map((f) => {
+              const val = getRowFieldValue(r, f.id);
+              const isNum = Boolean(f.isNumeric) && val !== '' && !isNaN(Number(val));
+              if (isNum) {
+                const styleId = f.id === 'total_duration' || f.id === 'extra_time' ? 'Int' : 'Number';
+                return `<Cell ss:StyleID="${styleId}"><Data ss:Type="Number">${val}</Data></Cell>`;
+              }
+              return `<Cell ss:StyleID="Data"><Data ss:Type="String">${escapeXml(val)}</Data></Cell>`;
+            })
+            .join('');
+          return `<Row>${cells}</Row>`;
+        })
+        .join('\n');
+
+      const xmlContent = `<?xml version="1.0" encoding="UTF-8"?>
+<?mso-application progid="Excel.Sheet"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+ xmlns:o="urn:schemas-microsoft-com:office:office"
+ xmlns:x="urn:schemas-microsoft-com:office:excel"
+ xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"
+ xmlns:html="http://www.w3.org/TR/REC-html40">
+ <Styles>
+  <Style ss:ID="Header">
+   <Font ss:Bold="1" ss:Color="#FFFFFF" ss:FontName="Calibri" ss:Size="11"/>
+   <Interior ss:Color="#1E293B" ss:Pattern="Solid"/>
+   <Alignment ss:Horizontal="Center" ss:Vertical="Center"/>
+   <Borders>
+    <Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#0F172A"/>
+   </Borders>
+  </Style>
+  <Style ss:ID="Data">
+   <Font ss:FontName="Calibri" ss:Size="11"/>
+   <Alignment ss:Vertical="Center"/>
+  </Style>
+  <Style ss:ID="Number">
+   <Font ss:FontName="Calibri" ss:Size="11"/>
+   <NumberFormat ss:Format="#,##0.000"/>
+   <Alignment ss:Horizontal="Right" ss:Vertical="Center"/>
+  </Style>
+  <Style ss:ID="Int">
+   <Font ss:FontName="Calibri" ss:Size="11"/>
+   <NumberFormat ss:Format="#,##0"/>
+   <Alignment ss:Horizontal="Right" ss:Vertical="Center"/>
+  </Style>
+ </Styles>
+ <Worksheet ss:Name="Gift Vouchers Report">
+  <Table>
+   <Row ss:Height="24">${headerCells}</Row>
+   ${rowNodes}
+  </Table>
+ </Worksheet>
+</Workbook>`;
+
+      const blob = new Blob([xmlContent], { type: 'application/vnd.ms-excel;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.setAttribute('href', url);
+      link.setAttribute('download', `ushspa_gift_vouchers_report_${nowStr}.xls`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    }
+
+    setExportModalOpen(false);
   };
 
   const today = todayKw();
@@ -818,12 +1052,16 @@ export function VoucherSalesReportTab() {
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={handleExportCsv}
+            onClick={() => openExportModal()}
             disabled={filteredRows.length === 0}
-            className="flex items-center gap-1.5 rounded-xl border border-border/60 bg-background px-3 py-2 text-xs font-semibold text-foreground hover:bg-muted/60 disabled:opacity-40 transition cursor-pointer"
+            className="flex items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs font-bold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-40 transition cursor-pointer"
           >
-            <Download className="h-3.5 w-3.5" />
-            <span>Export CSV</span>
+            <FileSpreadsheet className="h-3.5 w-3.5" />
+            <span>
+              {selectedFilteredRows.length > 0
+                ? `Generate Report (${selectedFilteredRows.length})`
+                : 'Generate Report'}
+            </span>
           </button>
           <button
             type="button"
@@ -926,12 +1164,60 @@ export function VoucherSalesReportTab() {
         </div>
       )}
 
+      {/* ── Selection Action Bar ── */}
+      {selectedFilteredRows.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-primary/30 bg-primary/5 px-4 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="font-bold text-foreground">
+              {selectedFilteredRows.length.toLocaleString()} selected
+            </span>
+            {selectedFilteredRows.length < filteredRows.length && (
+              <button
+                type="button"
+                onClick={selectAllFiltered}
+                className="font-semibold text-primary hover:underline cursor-pointer"
+              >
+                Select all {filteredRows.length.toLocaleString()} filtered
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={clearSelection}
+              className="font-semibold text-muted-foreground hover:text-foreground cursor-pointer"
+            >
+              Clear selection
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => openExportModal('selected')}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-3.5 py-1.5 text-xs font-bold text-white shadow-xs transition cursor-pointer"
+          >
+            <FileSpreadsheet className="h-3.5 w-3.5" />
+            <span>Export Selected ({selectedFilteredRows.length})</span>
+          </button>
+        </div>
+      )}
+
       {/* ── Data Table ── */}
       <div className="overflow-hidden rounded-2xl border border-border/60 bg-card shadow-xs">
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead>
               <tr className="border-b border-border/60 bg-muted/40 text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                <th className="w-10 px-3 py-3 text-center">
+                  <input
+                    type="checkbox"
+                    aria-label="Select all vouchers on this page"
+                    checked={isAllPageSelected}
+                    ref={(el) => {
+                      if (el) el.indeterminate = isSomePageSelected;
+                    }}
+                    onChange={togglePageSelection}
+                    disabled={paginatedRows.length === 0}
+                    className="h-4 w-4 rounded border-border accent-primary cursor-pointer"
+                  />
+                </th>
                 <th className="px-4 py-3 whitespace-nowrap">Voucher Code</th>
                 <th className="px-4 py-3 whitespace-nowrap">Activation Date</th>
                 <th className="px-4 py-3 whitespace-nowrap">Branch Name</th>
@@ -946,7 +1232,7 @@ export function VoucherSalesReportTab() {
             <tbody className="divide-y divide-border/50">
               {loading ? (
                 <tr>
-                  <td colSpan={9} className="px-4 py-14 text-center">
+                  <td colSpan={10} className="px-4 py-14 text-center">
                     <div className="inline-flex items-center gap-2 text-muted-foreground">
                       <Loader2 className="h-4 w-4 animate-spin text-primary" />
                       <span>Loading voucher sales report…</span>
@@ -955,7 +1241,7 @@ export function VoucherSalesReportTab() {
                 </tr>
               ) : paginatedRows.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="px-4 py-14 text-center text-muted-foreground">
+                  <td colSpan={10} className="px-4 py-14 text-center text-muted-foreground">
                     No vouchers match the selected filters.
                   </td>
                 </tr>
@@ -965,12 +1251,28 @@ export function VoucherSalesReportTab() {
                     label: r.status,
                     badge: 'bg-muted text-muted-foreground border-border',
                   };
+                  const isRowSelected = selectedIds.has(r.id);
                   return (
                     <tr
                       key={r.id}
                       onClick={() => setSelectedVoucherId(r.id)}
-                      className="hover:bg-primary/5 transition-colors align-top cursor-pointer group"
+                      className={cn(
+                        'transition-colors align-top cursor-pointer group',
+                        isRowSelected ? 'bg-primary/5 hover:bg-primary/10' : 'hover:bg-primary/5',
+                      )}
                     >
+                      <td
+                        className="w-10 px-3 py-3 text-center"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          type="checkbox"
+                          aria-label={`Select voucher ${r.voucherNumber}`}
+                          checked={isRowSelected}
+                          onChange={() => toggleRowSelection(r.id)}
+                          className="h-4 w-4 rounded border-border accent-primary cursor-pointer"
+                        />
+                      </td>
                       <td className="px-4 py-3 whitespace-nowrap">
                         <div className="font-mono font-bold text-foreground group-hover:text-primary transition-colors">
                           {r.voucherNumber}
@@ -1030,7 +1332,7 @@ export function VoucherSalesReportTab() {
             {!loading && filteredRows.length > 0 && (
               <tfoot>
                 <tr className="border-t-2 border-border bg-muted/40 font-bold text-foreground">
-                  <td colSpan={4} className="px-4 py-3 text-xs uppercase tracking-wider">
+                  <td colSpan={5} className="px-4 py-3 text-xs uppercase tracking-wider">
                     Total ({filteredRows.length.toLocaleString()} vouchers)
                   </td>
                   <td className="px-4 py-3 text-right font-mono tabular-nums whitespace-nowrap">
@@ -1919,6 +2221,258 @@ export function VoucherSalesReportTab() {
                 >
                   Close
                 </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ── Generate Gift Vouchers Report Modal (XLSX / CSV + Column Picker) ── */}
+      {exportModalOpen && (() => {
+        const targetCount =
+          exportScope === 'selected' && selectedFilteredRows.length > 0
+            ? selectedFilteredRows.length
+            : filteredRows.length;
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+            <div
+              className="absolute inset-0 bg-black/60 backdrop-blur-sm"
+              onClick={() => setExportModalOpen(false)}
+            />
+            <div className="relative z-10 w-full max-w-2xl max-h-[92vh] flex flex-col rounded-3xl border border-border/80 bg-card shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-200">
+              {/* Header */}
+              <div className="flex items-center justify-between border-b border-border/40 px-6 py-4 bg-muted/20 shrink-0">
+                <div className="flex items-center gap-3">
+                  <div className="grid h-10 w-10 place-items-center rounded-2xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                    <FileSpreadsheet className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-extrabold text-foreground leading-tight">
+                      Generate Gift Vouchers Report
+                    </h3>
+                    <p className="text-xs text-muted-foreground mt-0.5">
+                      Select columns and export format ({targetCount.toLocaleString()} record{targetCount !== 1 ? 's' : ''})
+                    </p>
+                  </div>
+                </div>
+                <button
+                  onClick={() => setExportModalOpen(false)}
+                  type="button"
+                  className="grid h-8 w-8 place-items-center rounded-xl bg-muted/60 hover:bg-muted transition text-muted-foreground hover:text-foreground cursor-pointer"
+                  aria-label="Close"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              {/* Scrollable Content */}
+              <div className="p-6 space-y-5 overflow-y-auto flex-1">
+                {/* Scope selection (when a subset is selected) */}
+                {selectedFilteredRows.length > 0 && selectedFilteredRows.length < filteredRows.length && (
+                  <div className="rounded-2xl border border-border/60 bg-muted/20 p-3 space-y-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                      Records To Include:
+                    </span>
+                    <div className="grid grid-cols-2 gap-2 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setExportScope('selected')}
+                        className={cn(
+                          'flex items-center justify-between p-2.5 rounded-xl border font-semibold transition cursor-pointer',
+                          exportScope === 'selected'
+                            ? 'border-primary bg-primary/10 text-primary'
+                            : 'border-border bg-card text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        <span>Selected Vouchers</span>
+                        <span className="font-mono font-bold text-foreground">{selectedFilteredRows.length}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setExportScope('all')}
+                        className={cn(
+                          'flex items-center justify-between p-2.5 rounded-xl border font-semibold transition cursor-pointer',
+                          exportScope === 'all'
+                            ? 'border-primary bg-primary/10 text-primary'
+                            : 'border-border bg-card text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        <span>All Filtered Vouchers</span>
+                        <span className="font-mono font-bold text-foreground">{filteredRows.length}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* 1. Format Selection (XLSX / CSV) */}
+                <div className="space-y-2">
+                  <label className="text-xs font-bold uppercase tracking-wider text-muted-foreground block">
+                    1. Choose Report Format
+                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {/* XLSX */}
+                    <button
+                      type="button"
+                      onClick={() => setExportFormat('xlsx')}
+                      className={cn(
+                        'flex flex-col items-start p-3.5 rounded-2xl border text-left transition cursor-pointer',
+                        exportFormat === 'xlsx'
+                          ? 'border-emerald-500/80 bg-emerald-500/10 ring-1 ring-emerald-500/30'
+                          : 'border-border bg-card hover:bg-muted/40',
+                      )}
+                    >
+                      <div className="flex items-center justify-between w-full mb-1.5">
+                        <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                          <FileSpreadsheet className="h-4 w-4" />
+                        </div>
+                        {exportFormat === 'xlsx' && (
+                          <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                        )}
+                      </div>
+                      <span className="font-bold text-xs text-foreground">Excel Workbook</span>
+                      <span className="text-[10px] text-muted-foreground mt-0.5">
+                        Formatted spreadsheet (.xlsx / .xls)
+                      </span>
+                    </button>
+
+                    {/* CSV */}
+                    <button
+                      type="button"
+                      onClick={() => setExportFormat('csv')}
+                      className={cn(
+                        'flex flex-col items-start p-3.5 rounded-2xl border text-left transition cursor-pointer',
+                        exportFormat === 'csv'
+                          ? 'border-blue-500/80 bg-blue-500/10 ring-1 ring-blue-500/30'
+                          : 'border-border bg-card hover:bg-muted/40',
+                      )}
+                    >
+                      <div className="flex items-center justify-between w-full mb-1.5">
+                        <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-blue-500/15 text-blue-600 dark:text-blue-400">
+                          <FileText className="h-4 w-4" />
+                        </div>
+                        {exportFormat === 'csv' && (
+                          <span className="h-2 w-2 rounded-full bg-blue-500" />
+                        )}
+                      </div>
+                      <span className="font-bold text-xs text-foreground">CSV Table</span>
+                      <span className="text-[10px] text-muted-foreground mt-0.5">
+                        UTF-8 comma-separated (.csv)
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* 2. Column Selection */}
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between flex-wrap gap-2">
+                    <div>
+                      <label className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                        2. Select Report Columns
+                      </label>
+                      <p className="text-[11px] text-muted-foreground mt-0.5">
+                        <strong className="text-foreground">{selectedFieldIds.size}</strong> of {VOUCHER_REPORT_FIELDS.length} columns selected
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedFieldIds(new Set(VOUCHER_REPORT_FIELDS.map((f) => f.id)))}
+                        className="text-xs font-semibold text-primary hover:underline cursor-pointer"
+                      >
+                        Select All
+                      </button>
+                      <span className="text-muted-foreground/40">•</span>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedFieldIds(new Set())}
+                        className="text-xs font-semibold text-muted-foreground hover:text-foreground cursor-pointer"
+                      >
+                        Deselect All
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Category Filter Chips */}
+                  <div className="flex flex-wrap gap-1.5">
+                    {REPORT_FIELD_CATEGORIES.map((cat) => {
+                      const catFields = VOUCHER_REPORT_FIELDS.filter((f) => f.category === cat);
+                      const count = catFields.filter((f) => selectedFieldIds.has(f.id)).length;
+                      const isAll = count === catFields.length;
+                      return (
+                        <button
+                          key={cat}
+                          type="button"
+                          onClick={() => handleToggleFieldCategory(cat)}
+                          className={cn(
+                            'inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-xs font-semibold border transition cursor-pointer',
+                            isAll
+                              ? 'bg-primary/10 border-primary/40 text-primary'
+                              : count > 0
+                              ? 'bg-muted border-border text-foreground'
+                              : 'bg-background border-border/60 text-muted-foreground hover:bg-muted/40',
+                          )}
+                        >
+                          <span>{cat}</span>
+                          <span className="text-[10px] px-1 rounded-md bg-background/80 font-mono font-bold">
+                            {count}/{catFields.length}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Checkbox Grid */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-[300px] overflow-y-auto p-2 border border-border/50 rounded-2xl bg-muted/10">
+                    {VOUCHER_REPORT_FIELDS.map((field) => {
+                      const isChecked = selectedFieldIds.has(field.id);
+                      return (
+                        <label
+                          key={field.id}
+                          className={cn(
+                            'flex items-center gap-2.5 rounded-xl border px-3 py-2 text-xs cursor-pointer transition select-none',
+                            isChecked
+                              ? 'border-primary/40 bg-primary/5 text-foreground font-semibold'
+                              : 'border-border/50 bg-card text-muted-foreground hover:text-foreground hover:bg-muted/40',
+                          )}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => handleToggleField(field.id)}
+                            className="h-4 w-4 rounded border-border accent-primary cursor-pointer shrink-0"
+                          />
+                          <span className="truncate flex-1">{field.label}</span>
+                          <span className="text-[10px] text-muted-foreground/80 shrink-0">{field.category}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* Footer */}
+              <div className="flex items-center justify-between border-t border-border/40 bg-muted/20 px-6 py-4 shrink-0">
+                <span className="text-xs text-muted-foreground">
+                  {selectedFieldIds.size === 0 ? 'Select at least 1 column' : `${targetCount.toLocaleString()} row${targetCount !== 1 ? 's' : ''} · ${selectedFieldIds.size} col${selectedFieldIds.size !== 1 ? 's' : ''}`}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setExportModalOpen(false)}
+                    className="rounded-xl border border-border bg-card px-4 py-2 text-xs font-semibold text-foreground hover:bg-muted cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedFieldIds.size === 0 || targetCount === 0}
+                    onClick={handleGenerateReport}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 px-5 py-2 text-xs font-bold text-white shadow-xs transition cursor-pointer"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Export {exportFormat.toUpperCase()}</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
