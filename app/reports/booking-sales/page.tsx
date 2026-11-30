@@ -199,22 +199,27 @@ function classifyBooking(b: Booking): { itemCategory: ItemCategoryKey; itemLabel
 function extractTherapistList(b: Booking, raw: Record<string, any>): string[] {
   const seen = new Set<string>();
   const names: string[] = [];
-  const push = (val: unknown) => {
+  const toFirstName = (val: unknown): string => {
     const s = String(val ?? '').trim();
-    if (!s) return;
-    const key = s.toLowerCase();
+    if (!s) return '';
+    return s.split(/\s+/)[0] || '';
+  };
+  const push = (val: unknown) => {
+    const first = toFirstName(val);
+    if (!first) return;
+    const key = first.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
-    names.push(s);
+    names.push(first);
   };
   const pushObj = (obj: any) => {
     if (!obj || typeof obj !== 'object') return;
-    const full =
+    const candidate =
+      obj.first_name ||
       obj.full_name ||
       obj.name ||
-      obj.therapist_name ||
-      [obj.first_name, obj.last_name].filter(Boolean).join(' ').trim();
-    push(full);
+      obj.therapist_name;
+    push(candidate);
   };
 
   // 1. Therapist completion ledger (authoritative for completed bookings)
