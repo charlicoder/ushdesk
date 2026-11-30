@@ -2168,24 +2168,16 @@ export default function TherapistSchedulePage() {
     targetTimeSlot: string,
     bookingData: DraggedBookingData,
   ): { isValid: boolean; reason?: string } => {
-    // 1. Couple/Double room rule: must keep the exact same timeslot
+    // 1. Same-slot & couple-room duplicate-therapist checks
+    if (targetTherapist.id === bookingData.sourceTherapistId && targetTimeSlot === bookingData.originalTimeSlot) {
+      return { isValid: false, reason: 'Current slot' };
+    }
     if (bookingData.isCoupleRoom) {
-      if (targetTimeSlot !== bookingData.originalTimeSlot) {
-        return { isValid: false, reason: 'Couple room must keep the same timeslot' };
-      }
-      if (targetTherapist.id === bookingData.sourceTherapistId) {
-        return { isValid: false, reason: 'Already assigned to this therapist' };
-      }
       const otherId = bookingData.isSecondaryTherapist
         ? bookingData.primaryTherapistId
         : bookingData.secondaryTherapistId;
       if (otherId && targetTherapist.id === otherId) {
         return { isValid: false, reason: 'Therapist is already assigned to the other couple room slot' };
-      }
-    } else {
-      // Non-couple session: cannot drop onto the exact same therapist at the exact same timeslot
-      if (targetTherapist.id === bookingData.sourceTherapistId && targetTimeSlot === bookingData.originalTimeSlot) {
-        return { isValid: false, reason: 'Current slot' };
       }
     }
 
@@ -2196,11 +2188,8 @@ export default function TherapistSchedulePage() {
       }
     }
 
-    // 3. Therapist availability check across the entire duration
-    // For admin reassigning a completed booking, keep the original time and only block
-    // if the target therapist has another booking, break, or leave during that window.
-    const effectiveTimeSlot = bookingData.isCompleted ? bookingData.originalTimeSlot : targetTimeSlot;
-    const startMin = slotToMinutes(effectiveTimeSlot);
+    // 3. Therapist availability check across the entire duration at the target timeslot
+    const startMin = slotToMinutes(targetTimeSlot);
     const dur = bookingData.durationMinutes > 0 ? bookingData.durationMinutes : grid.slot_duration_minutes;
     const endMin = startMin + dur;
 
@@ -2270,12 +2259,12 @@ export default function TherapistSchedulePage() {
               therapist_name: targetTherapist.name,
               name: targetTherapist.name,
             };
-            if (!bookingData.isCompleted && targetTimeSlot !== bookingData.originalTimeSlot) {
-              const window = buildAppointmentWindow(selectedDate, toHHMM(targetTimeSlot), bookingData.durationMinutes);
-              sObj.appointment_start = window.appointment_start;
-              sObj.appointment_end = window.appointment_end;
-              sObj.startTime = targetTimeSlot;
-            }
+          }
+          if (targetTimeSlot !== bookingData.originalTimeSlot) {
+            const window = buildAppointmentWindow(selectedDate, toHHMM(targetTimeSlot), bookingData.durationMinutes);
+            sObj.appointment_start = window.appointment_start;
+            sObj.appointment_end = window.appointment_end;
+            sObj.startTime = targetTimeSlot;
           }
           return sObj;
         });
@@ -2323,12 +2312,12 @@ export default function TherapistSchedulePage() {
             therapist_name: targetTherapist.name,
             name: targetTherapist.name,
           };
-          if (!bookingData.isCompleted && targetTimeSlot !== bookingData.originalTimeSlot) {
-            const window = buildAppointmentWindow(selectedDate, toHHMM(targetTimeSlot), bookingData.durationMinutes);
-            payload.appointment_start = window.appointment_start;
-            payload.appointment_end = window.appointment_end;
-            payload.appointment_time = targetTimeSlot;
-          }
+        }
+        if (targetTimeSlot !== bookingData.originalTimeSlot) {
+          const window = buildAppointmentWindow(selectedDate, toHHMM(targetTimeSlot), bookingData.durationMinutes);
+          payload.appointment_start = window.appointment_start;
+          payload.appointment_end = window.appointment_end;
+          payload.appointment_time = targetTimeSlot;
         }
 
         const res = await authedFetch(`/booknpay/api/v1/bookings/${bookingData.bookingId}/`, {
