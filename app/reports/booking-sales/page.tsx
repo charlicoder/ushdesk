@@ -88,6 +88,7 @@ interface SalesLineRow {
   description: string;         // Joined description (for search / CSV)
   descriptionLines: string[];  // Individual lines (one service per line + add-ons + extra minutes)
   qty: number;
+  durationMinutes?: number;
   cost: number;
   disc: number;
   profitPct: number;
@@ -361,6 +362,23 @@ function buildBookingDescriptionLines(b: Booking, raw: Record<string, any>, item
   return lines;
 }
 
+function toTherapistFirstName(val: unknown): string {
+  const s = String(val ?? '').trim();
+  if (!s || s === '—') return '';
+  return s.split(/\s+/)[0] || '';
+}
+
+function extractObjTherapistFirstName(obj: any): string {
+  if (!obj || typeof obj !== 'object') return '';
+  return toTherapistFirstName(
+    obj.first_name || obj.full_name || obj.name || obj.therapist_name,
+  );
+}
+
+function round3(n: number): number {
+  return Math.round(n * 1000) / 1000;
+}
+
 function expandCompletedBookings(bookings: Booking[]): SalesLineRow[] {
   const rows: SalesLineRow[] = [];
 
@@ -374,22 +392,61 @@ function expandCompletedBookings(bookings: Booking[]): SalesLineRow[] {
     const client = String(b.customer_name || 'Guest').trim();
     const branchName = normalizeBranchName(b.branch_name || 'Other Branch') || 'Other Branch';
     const currency = b.currency || 'KWD';
-    const bookingTotal = num(b.total_amount || b.total_price || b.service_price);
+
+    const sessionsArr: any[] = Array.isArray(raw.sessions) ? raw.sessions : [];
+    const rawSvcs: any[] = Array.isArray(raw.services) && raw.services.length > 0
+      ? raw.services
+      : Array.isArray(b.services) && b.services.length > 0
+      ? b.services
+      : [];
+    const firstSessSvc = sessionsArr[0]?.services?.[0];
+    const firstSvc = rawSvcs[0];
+    const isPackage = Boolean(
+      raw.voucher_data?.is_package ||
+      raw.service_data?.is_packaged_services ||
+      raw.service_data?.is_packaged ||
+      firstSvc?.package_id ||
+      firstSvc?.package_name ||
+      firstSvc?.service_data?.is_packaged_services ||
+      firstSvc?.service_data?.package_name ||
+      firstSessSvc?.package_id ||
+      firstSessSvc?.package_name ||
+      firstSessSvc?.service_data?.is_packaged_services ||
+      firstSessSvc?.service_data?.package_name,
+    );
+    const packageName = String(
+      raw.package_name ||
+      raw.voucher_data?.package_name ||
+      firstSvc?.package_name ||
+      firstSvc?.service_data?.package_name ||
+      firstSessSvc?.package_name ||
+      firstSessSvc?.service_data?.package_name ||
+      raw.service_data?.package_name ||
+      (isPackage ? (raw.service_data?.name || b.service_name || '') : ''),
+    ).trim();
+
     const bookingDisc = num(
       b.discount ||
       raw.discount ||
       raw.pricing_details?.discount ||
       raw.pricing_details?.discount_amount ||
-      0
+      0,
     );
-    // Original price before discount (must always equal Total + Discount, and never be smaller than Total)
-    const sessionsArr = Array.isArray(raw.sessions) ? raw.sessions : [];
+    const rawTotal = num(b.total_amount || b.total_price || b.service_price);
+    const pkgBasePrice = num(
+      firstSessSvc?.package_price ??
+      firstSvc?.package_price ??
+      raw.voucher_data?.package_price ??
+      raw.service_data?.package_price ??
+      raw.package_price ??
+      raw.base_price ??
+      raw.arrangement_price,
+    );
+    const origAddons = num(raw.addon_price ?? raw.pricing?.addon_price ?? b.addon_price);
     const sessExtraSum = sessionsArr.reduce(
       (sum: number, s: any) => sum + num(s?.price_for_extra_minutes ?? s?.extra_price ?? 0),
       0,
     );
-    const origArr = num(raw.arrangement_price ?? raw.pricing?.arrangement_price ?? b.service_price);
-    const origAddons = num(raw.addon_price ?? raw.pricing?.addon_price ?? b.addon_price);
     const origExtra = num(
       raw.price_for_extra_minutes ??
       raw.pricing?.price_for_extra_minutes ??
@@ -397,38 +454,303 @@ function expandCompletedBookings(bookings: Booking[]): SalesLineRow[] {
       (b as any).price_for_extra_minutes ??
       sessExtraSum,
     );
-    const origPartsSum = origArr + origAddons + origExtra;
+    const bookingTotal =
+      isPackage &&
+      pkgBasePrice > 0 &&
+      origAddons > 0 &&
+      origExtra === 0 &&
+      rawTotal >= pkgBasePrice + origAddons - bookingDisc - 0.01
+        ? Math.max(0, pkgBasePrice - bookingDisc)
+        : rawTotal;
+
+    const origArr = num(raw.arrangement_price ?? raw.pricing?.arrangement_price ?? b.service_price);
+    const origPartsSum = isPackage ? (pkgBasePrice > 0 ? pkgBasePrice : origArr) + origExtra : origArr + origAddons + origExtra;
     const expectedCost = bookingTotal + bookingDisc;
     const bookingCost = Math.max(origPartsSum, expectedCost);
 
     const { itemCategory, itemLabel, paymentType } = classifyBooking(b);
-    const therapistList = extractTherapistList(b, raw);
-    const therapists = therapistList.length > 0 ? therapistList.join(', ') : '—';
-    const descriptionLines = buildBookingDescriptionLines(b, raw, itemCategory);
-    const description = descriptionLines.join(' ');
+    const courseName = String((b.course_data as any)?.course_name || (b.course_data as any)?.name || '').trim();
 
-    rows.push({
-      key: `${b.id}-main`,
-      bookingId: b.id,
-      booking: b,
-      dateIso: dIso,
-      dateDisplay,
-      document: docNo,
-      client,
-      branchName,
-      itemCategory,
-      itemLabel,
-      paymentType,
-      therapists,
-      therapistList,
-      description,
-      descriptionLines,
-      qty: 1,
-      cost: bookingCost,
-      disc: bookingDisc,
-      profitPct: 0,
-      total: bookingTotal,
-      currency,
+    type SplitPiece = {
+      keySuffix: string;
+      therapistName: string;
+      descriptionLines: string[];
+      total: number;
+      durationMinutes?: number;
+    };
+    const pieces: SplitPiece[] = [];
+
+    // 1. Prefer authoritative persisted completion ledger (already 1 entry per session × therapist,
+    //    with services + add-ons + extra minutes reconciled to bookingTotal and split equally across co-therapists)
+    const persistedLedger: any[] = Array.isArray(raw.completed_therapist_services)
+      ? raw.completed_therapist_services
+      : [];
+
+    if (persistedLedger.length > 0) {
+      const ledgerSum = persistedLedger.reduce((acc, e) => acc + num(e?.total_price), 0);
+      const ledgerScale =
+        isPackage && bookingTotal > 0 && ledgerSum > bookingTotal + 0.01
+          ? bookingTotal / ledgerSum
+          : 1;
+
+      persistedLedger.forEach((entry, idx) => {
+        const thFirst =
+          toTherapistFirstName(entry?.therapist_name) ||
+          extractObjTherapistFirstName(entry?.therapist_data) ||
+          '—';
+        const entrySvcs: any[] = Array.isArray(entry?.services) ? entry.services : [];
+        const entryAddons: any[] = Array.isArray(entry?.addons) ? entry.addons : [];
+        const extraMins = Number(entry?.extra_minutes ?? 0) || 0;
+        const extraPrice = num(entry?.extra_minutes_price);
+
+        const svcNames = entrySvcs
+          .map((sv: any) => String(sv?.name || '').trim())
+          .filter(Boolean);
+        const addonNames = entryAddons
+          .map((a: any) => String(a?.name || '').trim())
+          .filter(Boolean);
+
+        let lines: string[];
+        if (entry?.is_package && (entry?.package_name || packageName)) {
+          const pName = String(entry?.package_name || packageName).trim();
+          const joinedSvcs = svcNames.join(' + ');
+          lines = [
+            joinedSvcs && joinedSvcs.toLowerCase() !== pName.toLowerCase()
+              ? `${pName} — ${joinedSvcs}`
+              : pName,
+          ];
+        } else {
+          const baseNames = svcNames.length > 0 ? svcNames : [String(b.service_name || 'Spa Service').trim()];
+          lines =
+            itemCategory === 'course' && courseName
+              ? baseNames.map((n, i) => (i === 0 ? `${courseName} — ${n}` : n))
+              : [...baseNames];
+        }
+        if (addonNames.length > 0) {
+          lines.push(`+ Add-ons: ${addonNames.join(', ')}`);
+        }
+        if (extraMins > 0) {
+          lines.push(`+ Extra Time (+${extraMins}m)`);
+        } else if (extraPrice > 0) {
+          lines.push('+ Extra Time');
+        }
+
+        pieces.push({
+          keySuffix: `ledger-${idx}`,
+          therapistName: thFirst,
+          descriptionLines: lines,
+          total: round3(num(entry?.total_price) * ledgerScale),
+          durationMinutes: Number(entry?.duration_minutes ?? 0) || undefined,
+        });
+      });
+    } else if (sessionsArr.length > 0) {
+      // 2. Fallback: expand per session × per unique therapist on that session
+      //    Session price = services + add-ons + extra minutes (reconciled to bookingTotal; divided equally across co-therapists)
+      const singleSess = sessionsArr.length === 1;
+      const bkAddons: any[] = Array.isArray(raw.addons) ? raw.addons : [];
+      const bkExtraMins = Number(raw.extra_minutes ?? b.extra_minutes ?? 0) || 0;
+      const sessFallbackShare = bookingTotal / sessionsArr.length;
+
+      // Build booking-wide addon catalog price map from all services' service_data.addons
+      const addonCatMap = new Map<string, number>();
+      for (const s of sessionsArr) {
+        const sList: any[] = Array.isArray(s?.services) ? s.services : [];
+        for (const sv of sList) {
+          const caList: any[] = Array.isArray(sv?.service_data?.addons) ? sv.service_data.addons : [];
+          for (const ca of caList) {
+            const cp = num(ca?.price ?? ca?.base_price);
+            if (cp <= 0) continue;
+            const aid = String(ca?.id ?? ca?.addon_id ?? '').trim().toLowerCase();
+            const aname = String(ca?.name ?? ca?.addon_name ?? '').trim().toLowerCase();
+            if (aid && !addonCatMap.has(aid)) addonCatMap.set(aid, cp);
+            if (aname && !addonCatMap.has(aname)) addonCatMap.set(aname, cp);
+          }
+        }
+      }
+
+      const rawPools = sessionsArr.map((sess: any) => {
+        const sSvcs: any[] = Array.isArray(sess?.services) ? sess.services : [];
+        const svSum = sSvcs.reduce(
+          (acc, sv) => acc + num(sv?.discounted_price ?? sv?.total_price ?? sv?.price ?? sv?.base_price ?? sv?.service_data?.price ?? sv?.service_data?.base_price),
+          0,
+        );
+        const catSum = sSvcs.reduce((acc, sv) => {
+          const sd = sv?.service_data ?? {};
+          const pkgCarrier = num(sv?.package_price) || bookingTotal;
+          const sdBase = num(sd?.base_price ?? sd?.price ?? sv?.original_base_price);
+          if (sdBase > 0 && (pkgCarrier <= 0 || Math.abs(sdBase - pkgCarrier) > 0.005)) {
+            return acc + sdBase;
+          }
+          const arrPrices: any[] = Array.isArray(sd?.arrangement_prices) ? sd.arrangement_prices : [];
+          const nonCouple = arrPrices
+            .filter((ap) => num(ap?.price) > 0 && String(ap?.arrangement_type ?? '').toLowerCase() !== 'couple_room')
+            .map((ap) => num(ap?.price));
+          const allPos = arrPrices.filter((ap) => num(ap?.price) > 0).map((ap) => num(ap?.price));
+          if (nonCouple.length > 0) return acc + Math.min(...nonCouple);
+          if (allPos.length > 0) return acc + Math.min(...allPos);
+          return acc + (sdBase || num(sv?.base_price ?? sv?.price));
+        }, 0) +
+          (Array.isArray(sess?.addons) ? sess.addons : []).reduce((acc: number, a: any) => {
+            let ap = num(a?.original_price ?? a?.price ?? a?.base_price);
+            if (ap <= 0) {
+              const aid = String(a?.addon_id ?? a?.id ?? '').trim().toLowerCase();
+              const aname = String(a?.name ?? a?.addon_name ?? '').trim().toLowerCase();
+              ap = addonCatMap.get(aid) ?? addonCatMap.get(aname) ?? 0;
+            }
+            return acc + ap;
+          }, 0);
+        const sAddons: any[] = Array.isArray(sess?.addons) && sess.addons.length > 0
+          ? sess.addons
+          : (singleSess ? bkAddons : []);
+        let adSum = isPackage
+          ? 0
+          : sAddons.reduce((acc, a) => acc + num(a?.discounted_price ?? a?.price ?? a?.base_price), 0);
+        if (!isPackage && adSum <= 0) {
+          adSum = num(sess?.addons_price ?? (singleSess ? origAddons : 0));
+        }
+        let exSum = num(sess?.discounted_extra_price ?? sess?.price_for_extra_minutes ?? sess?.extra_price);
+        if (exSum <= 0 && singleSess && origExtra > 0) exSum = origExtra;
+
+        const computed = svSum + adSum + exSum;
+        const sTotal = num(sess?.discounted_total_price ?? sess?.total_amount ?? sess?.session_price ?? sess?.price);
+        if (isPackage) {
+          if (catSum > 0) return catSum + exSum;
+          return svSum > 0 ? svSum + exSum : (sTotal > 0 ? sTotal : sessFallbackShare);
+        }
+        if (computed > 0) return Math.max(computed, sTotal);
+        return sTotal > 0 ? sTotal : sessFallbackShare;
+      });
+      const sumRawPools = rawPools.reduce((a, c) => a + c, 0);
+      const scaleFactor = bookingTotal > 0 && sumRawPools > 0 ? bookingTotal / sumRawPools : 1;
+
+      sessionsArr.forEach((sess: any, sIdx: number) => {
+        const thList: string[] = [];
+        const seenTh = new Set<string>();
+        const pushTh = (name: string) => {
+          if (!name) return;
+          const k = name.toLowerCase();
+          if (seenTh.has(k)) return;
+          seenTh.add(k);
+          thList.push(name);
+        };
+        pushTh(toTherapistFirstName(sess?.therapist_name) || extractObjTherapistFirstName(sess?.therapist_data));
+        pushTh(toTherapistFirstName(sess?.secondary_therapist_name) || extractObjTherapistFirstName(sess?.secondary_therapist_data));
+        pushTh(toTherapistFirstName(sess?.tertiary_therapist_name) || extractObjTherapistFirstName(sess?.tertiary_therapist_data));
+        if (singleSess) {
+          pushTh(toTherapistFirstName(b.therapist_name) || extractObjTherapistFirstName(raw.therapist_data));
+          pushTh(toTherapistFirstName(raw.secondary_therapist_name) || extractObjTherapistFirstName(raw.secondary_therapist_data));
+          pushTh(toTherapistFirstName(raw.tertiary_therapist_name) || extractObjTherapistFirstName(raw.tertiary_therapist_data));
+        }
+        if (thList.length === 0) thList.push('—');
+
+        const sSvcs: any[] = Array.isArray(sess?.services) ? sess.services : [];
+        const svcNames = sSvcs
+          .map((sv: any) => String(sv?.service_data?.name || sv?.service_name || sv?.name || '').trim())
+          .filter(Boolean);
+        const sAddons: any[] = Array.isArray(sess?.addons) && sess.addons.length > 0
+          ? sess.addons
+          : (singleSess ? bkAddons : []);
+        const addonNames = sAddons
+          .map((a: any) => String(a?.name || a?.addon_name || '').trim())
+          .filter(Boolean);
+        const sExtraMins = Number(sess?.extra_minutes ?? (singleSess ? bkExtraMins : 0)) || 0;
+        const sExtraPrice = num(sess?.discounted_extra_price ?? sess?.price_for_extra_minutes ?? sess?.extra_price ?? (singleSess ? origExtra : 0));
+
+        let lines: string[];
+        if (isPackage && packageName) {
+          const joined = svcNames.join(' + ');
+          lines = [
+            joined && joined.toLowerCase() !== packageName.toLowerCase()
+              ? `${packageName} — ${joined}`
+              : packageName,
+          ];
+        } else {
+          const baseNames = svcNames.length > 0 ? svcNames : [String(sess?.service_name || b.service_name || 'Spa Service').trim()];
+          lines =
+            itemCategory === 'course' && courseName
+              ? baseNames.map((n, i) => (i === 0 ? `${courseName} — ${n}` : n))
+              : [...baseNames];
+        }
+        if (addonNames.length > 0) lines.push(`+ Add-ons: ${addonNames.join(', ')}`);
+        if (sExtraMins > 0) lines.push(`+ Extra Time (+${sExtraMins}m)`);
+        else if (sExtraPrice > 0) lines.push('+ Extra Time');
+
+        const sessPool = rawPools[sIdx] * scaleFactor;
+        const perTh = round3(sessPool / thList.length);
+        const sDur = Number(sess?.total_session_duration ?? sess?.duration_minutes ?? 0) || undefined;
+
+        thList.forEach((thName, tIdx) => {
+          pieces.push({
+            keySuffix: `s${sIdx}-t${tIdx}`,
+            therapistName: thName,
+            descriptionLines: lines,
+            total: perTh,
+            durationMinutes: sDur,
+          });
+        });
+      });
+    } else {
+      // 3. No sessions array: split equally across all unique booking-level therapists
+      const therapistList = extractTherapistList(b, raw);
+      const thList = therapistList.length > 0 ? therapistList : ['—'];
+      const descriptionLines = buildBookingDescriptionLines(b, raw, itemCategory);
+      const perTh = round3(bookingTotal / thList.length);
+      thList.forEach((thName, tIdx) => {
+        pieces.push({
+          keySuffix: `t${tIdx}`,
+          therapistName: thName,
+          descriptionLines,
+          total: perTh,
+          durationMinutes: Number(raw.total_duration ?? raw.duration_minutes ?? b.duration_minutes ?? 0) || undefined,
+        });
+      });
+    }
+
+    // Reconcile rounding residual on piece totals so sum(piece.total) == bookingTotal
+    if (pieces.length > 0 && bookingTotal > 0) {
+      const sumPieces = pieces.reduce((acc, p) => acc + p.total, 0);
+      const diff = round3(bookingTotal - sumPieces);
+      if (Math.abs(diff) > 0 && Math.abs(diff) <= 0.05) {
+        pieces[0].total = round3(Math.max(0, pieces[0].total + diff));
+      }
+    }
+
+    // Emit one SalesLineRow per piece with proportional discount & cost
+    let remainingDisc = bookingDisc;
+    let remainingCost = bookingCost;
+    pieces.forEach((piece, idx) => {
+      const isLast = idx === pieces.length - 1;
+      const ratio = bookingTotal > 0 ? piece.total / bookingTotal : 1 / Math.max(1, pieces.length);
+      const rowDisc = isLast ? round3(Math.max(0, remainingDisc)) : round3(bookingDisc * ratio);
+      const rowCost = isLast ? round3(Math.max(piece.total, remainingCost)) : round3(Math.max(piece.total, piece.total + rowDisc));
+      remainingDisc = round3(remainingDisc - rowDisc);
+      remainingCost = round3(remainingCost - rowCost);
+
+      const thArr = piece.therapistName && piece.therapistName !== '—' ? [piece.therapistName] : [];
+      rows.push({
+        key: `${b.id}-${piece.keySuffix}`,
+        bookingId: b.id,
+        booking: b,
+        dateIso: dIso,
+        dateDisplay,
+        document: docNo,
+        client,
+        branchName,
+        itemCategory,
+        itemLabel,
+        paymentType,
+        therapists: thArr.length > 0 ? thArr.join(', ') : '—',
+        therapistList: thArr,
+        description: piece.descriptionLines.join(' '),
+        descriptionLines: piece.descriptionLines,
+        qty: 1,
+        durationMinutes: piece.durationMinutes,
+        cost: rowCost,
+        disc: rowDisc,
+        profitPct: 0,
+        total: piece.total,
+        currency,
+      });
     });
   }
 
@@ -730,7 +1052,7 @@ export default function BookingSalesReportPage() {
       case 'description': return r.descriptionLines.join(' | ') || r.description;
       case 'therapists': return r.therapistList.length > 0 ? r.therapistList.join(', ') : '—';
       case 'qty': return fmtQty(r.qty);
-      case 'duration': return String(Number(raw.total_duration ?? raw.duration_minutes ?? b.duration_minutes ?? 0) || 0);
+      case 'duration': return String(r.durationMinutes ?? (Number(raw.total_duration ?? raw.duration_minutes ?? b.duration_minutes ?? 0) || 0));
       case 'cost': return fmtAmt(r.cost);
       case 'disc': return fmtAmt(r.disc);
       case 'discount_requested_by': return String(raw.discount_requested_by || raw.pricing_details?.discount_requested_by || raw.voucher_data?.discount_requested_by || '—');

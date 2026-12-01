@@ -21,6 +21,7 @@ interface CompletedServiceRecord {
   therapistName: string;
   branchName: string;
   serviceName: string;
+  appointmentDateRaw: string;
   completedAtRaw: string;
   completedDate: string;
   completedTime: string;
@@ -152,6 +153,41 @@ function isPackageBookingRecord(b: Booking): boolean {
   return false;
 }
 
+function resolveEffectiveBookingTotal(b: Booking): number {
+  const raw = (b.raw ?? {}) as Record<string, any>;
+  const rawTotal = num(b.total_amount || b.total_price || b.service_price);
+  if (!isPackageBookingRecord(b)) return rawTotal;
+
+  const sessions = Array.isArray(b.sessions) ? b.sessions : [];
+  const firstSessSvc = Array.isArray((sessions[0] as any)?.services) ? (sessions[0] as any).services[0] : null;
+  const svcs = Array.isArray(b.services) ? b.services : [];
+  const vd = (raw.voucher_data ?? {}) as Record<string, any>;
+  const sd = (raw.service_data ?? {}) as Record<string, any>;
+
+  const pkgPrice = num(
+    firstSessSvc?.package_price ??
+      (svcs[0] as any)?.package_price ??
+      vd.package_price ??
+      sd.package_price ??
+      raw.package_price ??
+      raw.base_price ??
+      raw.arrangement_price,
+  );
+  const addonPrice = num(raw.addon_price ?? b.addon_price);
+  const extraPrice = num(raw.price_for_extra_minutes ?? raw.extra_minutes_price);
+  const discount = num(raw.discount ?? b.discount);
+
+  if (
+    pkgPrice > 0 &&
+    addonPrice > 0 &&
+    extraPrice === 0 &&
+    rawTotal >= pkgPrice + addonPrice - discount - 0.01
+  ) {
+    return Math.max(0, pkgPrice - discount);
+  }
+  return rawTotal;
+}
+
 function extractCompletedRecords(bookings: Booking[]): CompletedServiceRecord[] {
   const out: CompletedServiceRecord[] = [];
 
@@ -162,9 +198,11 @@ function extractCompletedRecords(bookings: Booking[]): CompletedServiceRecord[] 
     const branchName = normalizeBranchName(b.branch_name || '—') || '—';
     const currency = b.currency || 'KWD';
     const raw = (b.raw ?? {}) as Record<string, any>;
+    const bookingAppointmentRaw =
+      String(b.appointment_start || raw.appointment_start || raw.appointment_date || b.created_at || '');
     const bookingCompletedAt =
       String(raw.completed_at || b.appointment_end || b.appointment_start || raw.updated_at || b.created_at || '');
-    const bookingTotal = num(b.total_amount || b.total_price || b.service_price);
+    const bookingTotal = resolveEffectiveBookingTotal(b);
 
     // 0. Authoritative persisted completion ledger (preferred when available on completed bookings)
     const persistedLedger = Array.isArray(raw.completed_therapist_services)
@@ -174,6 +212,11 @@ function extractCompletedRecords(bookings: Booking[]): CompletedServiceRecord[] 
       const uniqueThKeys = new Set(
         persistedLedger.map((e) => String(e.therapist_id || e.therapist_name || '').toLowerCase()).filter(Boolean),
       );
+      const ledgerSum = persistedLedger.reduce((acc, e) => acc + num(e.total_price), 0);
+      const ledgerScale =
+        isPackageBookingRecord(b) && bookingTotal > 0 && ledgerSum > bookingTotal + 0.01
+          ? bookingTotal / ledgerSum
+          : 1;
       persistedLedger.forEach((entry, idx) => {
         const thName = String(entry.therapist_name || b.therapist_name || 'Unassigned Therapist').trim();
         const thKey = String(entry.therapist_id || thName).toLowerCase();
@@ -198,6 +241,8 @@ function extractCompletedRecords(bookings: Booking[]): CompletedServiceRecord[] 
         }
         if (extraMins > 0) {
           label += ` (+${extraMins}m extra)`;
+        } else if (num(entry.extra_minutes_price) > 0) {
+          label += ' (+ extra time)';
         }
         out.push({
           key: `${b.id}-ledger-${idx}`,
@@ -207,10 +252,11 @@ function extractCompletedRecords(bookings: Booking[]): CompletedServiceRecord[] 
           therapistName: thName,
           branchName,
           serviceName: label,
+          appointmentDateRaw: bookingAppointmentRaw || compRaw,
           completedAtRaw: compRaw,
-          completedDate: fmtDate(compRaw),
-          completedTime: fmtTime(compRaw),
-          price: num(entry.total_price),
+          completedDate: fmtDate(bookingAppointmentRaw || compRaw),
+          completedTime: fmtTime(bookingAppointmentRaw || compRaw),
+          price: Math.round(num(entry.total_price) * ledgerScale * 1000) / 1000,
           currency: String(entry.currency || currency),
           isSplitShare: uniqueThKeys.size > 1,
         });
@@ -239,8 +285,26 @@ function extractCompletedRecords(bookings: Booking[]): CompletedServiceRecord[] 
         completedAtRaw: string;
         sessionIdx: number;
         sessionServicePrice: number;
+        sessionCatalogPrice: number;
       };
       const assignments: PkgAssignment[] = [];
+
+      // Build booking-wide addon catalog price map from all services' service_data.addons
+      const addonCatMap = new Map<string, number>();
+      for (const s of sessions) {
+        const sList: any[] = Array.isArray((s as any)?.services) ? (s as any).services : [];
+        for (const sv of sList) {
+          const caList: any[] = Array.isArray(sv?.service_data?.addons) ? sv.service_data.addons : [];
+          for (const ca of caList) {
+            const cp = num(ca?.price ?? ca?.base_price);
+            if (cp <= 0) continue;
+            const aid = String(ca?.id ?? ca?.addon_id ?? '').trim().toLowerCase();
+            const aname = String(ca?.name ?? ca?.addon_name ?? '').trim().toLowerCase();
+            if (aid && !addonCatMap.has(aid)) addonCatMap.set(aid, cp);
+            if (aname && !addonCatMap.has(aname)) addonCatMap.set(aname, cp);
+          }
+        }
+      }
 
       if (sessions.length > 0) {
         sessions.forEach((sess: any, sIdx: number) => {
@@ -261,6 +325,32 @@ function extractCompletedRecords(bookings: Booking[]): CompletedServiceRecord[] 
                   .join(' + ') || pkgDisplayName
               : String(sess.service_data?.name || sess.service_name || pkgDisplayName).trim();
           const sessSvcPrice = num(sess.services_price ?? sess.session_price ?? sess.price);
+          const sessCatPrice = sessSvcs.reduce((acc, sv) => {
+            const sd = sv?.service_data ?? {};
+            const pkgCarrier = num(sv?.package_price) || bookingTotal;
+            const sdBase = num(sd?.base_price ?? sd?.price ?? sv?.original_base_price);
+            if (sdBase > 0 && (pkgCarrier <= 0 || Math.abs(sdBase - pkgCarrier) > 0.005)) {
+              return acc + sdBase;
+            }
+            const arrPrices: any[] = Array.isArray(sd?.arrangement_prices) ? sd.arrangement_prices : [];
+            const nonCouple = arrPrices
+              .filter((ap) => num(ap?.price) > 0 && String(ap?.arrangement_type ?? '').toLowerCase() !== 'couple_room')
+              .map((ap) => num(ap?.price));
+            const allPos = arrPrices.filter((ap) => num(ap?.price) > 0).map((ap) => num(ap?.price));
+            if (nonCouple.length > 0) return acc + Math.min(...nonCouple);
+            if (allPos.length > 0) return acc + Math.min(...allPos);
+            return acc + (sdBase || num(sv?.base_price ?? sv?.price));
+          }, 0) +
+            (Array.isArray(sess.addons) ? sess.addons : []).reduce((acc: number, a: any) => {
+              let ap = num(a?.original_price ?? a?.price ?? a?.base_price);
+              if (ap <= 0) {
+                const aid = String(a?.addon_id ?? a?.id ?? '').trim().toLowerCase();
+                const aname = String(a?.name ?? a?.addon_name ?? '').trim().toLowerCase();
+                ap = addonCatMap.get(aid) ?? addonCatMap.get(aname) ?? 0;
+              }
+              return acc + ap;
+            }, 0) +
+            num(sess.price_for_extra_minutes ?? sess.extra_price);
           const displaySvcName = svcLabel !== pkgDisplayName ? `${pkgDisplayName} — ${svcLabel}` : pkgDisplayName;
 
           const seenInSess = new Set<string>([thKey]);
@@ -272,6 +362,7 @@ function extractCompletedRecords(bookings: Booking[]): CompletedServiceRecord[] 
             completedAtRaw: completedRaw,
             sessionIdx: sIdx,
             sessionServicePrice: sessSvcPrice,
+            sessionCatalogPrice: sessCatPrice,
           });
 
           const secThName = extractTherapistName(
@@ -293,6 +384,7 @@ function extractCompletedRecords(bookings: Booking[]): CompletedServiceRecord[] 
                 completedAtRaw: completedRaw,
                 sessionIdx: sIdx,
                 sessionServicePrice: sessSvcPrice,
+                sessionCatalogPrice: sessCatPrice,
               });
             }
           }
@@ -316,6 +408,7 @@ function extractCompletedRecords(bookings: Booking[]): CompletedServiceRecord[] 
                 completedAtRaw: completedRaw,
                 sessionIdx: sIdx,
                 sessionServicePrice: sessSvcPrice,
+                sessionCatalogPrice: sessCatPrice,
               });
             }
           }
@@ -334,6 +427,7 @@ function extractCompletedRecords(bookings: Booking[]): CompletedServiceRecord[] 
           completedAtRaw: bookingCompletedAt,
           sessionIdx: 0,
           sessionServicePrice: bookingTotal,
+          sessionCatalogPrice: bookingTotal,
         });
       }
       if (b.secondary_therapist_name && b.secondary_therapist_name !== '—') {
@@ -347,6 +441,7 @@ function extractCompletedRecords(bookings: Booking[]): CompletedServiceRecord[] 
             completedAtRaw: bookingCompletedAt,
             sessionIdx: 0,
             sessionServicePrice: bookingTotal,
+            sessionCatalogPrice: bookingTotal,
           });
         }
       }
@@ -362,21 +457,31 @@ function extractCompletedRecords(bookings: Booking[]): CompletedServiceRecord[] 
             completedAtRaw: bookingCompletedAt,
             sessionIdx: 0,
             sessionServicePrice: bookingTotal,
+            sessionCatalogPrice: bookingTotal,
           });
         }
       }
 
-      // 1. Service-wise division when multiple sessions ALL have positive service prices (not carrier-zero pattern)
-      const sessionPriceMap = new Map<number, { price: number; count: number }>();
+      // 1. Service-wise division when multiple sessions ALL have positive session prices
+      //    OR ALL have positive catalog service prices (service_data.base_price)
+      const sessionPriceMap = new Map<number, { price: number; catalogPrice: number; count: number }>();
       for (const a of assignments) {
-        const cur = sessionPriceMap.get(a.sessionIdx) ?? { price: a.sessionServicePrice, count: 0 };
+        const cur = sessionPriceMap.get(a.sessionIdx) ?? { price: a.sessionServicePrice, catalogPrice: a.sessionCatalogPrice, count: 0 };
         cur.count += 1;
         sessionPriceMap.set(a.sessionIdx, cur);
       }
-      const canDivideServiceWise =
+      const useStoredSessPrices =
         sessionPriceMap.size > 1 &&
         Array.from(sessionPriceMap.values()).every((v) => v.price > 0);
-      const sumSessionPrices = Array.from(sessionPriceMap.values()).reduce((s, v) => s + v.price, 0);
+      const useCatalogSessPrices =
+        !useStoredSessPrices &&
+        sessionPriceMap.size > 1 &&
+        Array.from(sessionPriceMap.values()).every((v) => v.catalogPrice > 0);
+      const canDivideServiceWise = useStoredSessPrices || useCatalogSessPrices;
+      const sumSessionPrices = Array.from(sessionPriceMap.values()).reduce(
+        (s, v) => s + (useStoredSessPrices ? v.price : v.catalogPrice),
+        0,
+      );
 
       // 2. Otherwise divide total package price equally among all unique therapists involved
       const rowsPerTherapist = new Map<string, number>();
@@ -390,7 +495,8 @@ function extractCompletedRecords(bookings: Booking[]): CompletedServiceRecord[] 
         let priceShare: number;
         if (canDivideServiceWise && sumSessionPrices > 0) {
           const sInfo = sessionPriceMap.get(a.sessionIdx)!;
-          priceShare = (bookingTotal * (sInfo.price / sumSessionPrices)) / Math.max(1, sInfo.count);
+          const weight = useStoredSessPrices ? sInfo.price : sInfo.catalogPrice;
+          priceShare = (bookingTotal * (weight / sumSessionPrices)) / Math.max(1, sInfo.count);
         } else {
           const countForTh = rowsPerTherapist.get(a.therapistKey) ?? 1;
           priceShare = equalTherapistShare / countForTh;
@@ -403,9 +509,10 @@ function extractCompletedRecords(bookings: Booking[]): CompletedServiceRecord[] 
           therapistName: a.therapistName,
           branchName,
           serviceName: a.serviceName,
+          appointmentDateRaw: bookingAppointmentRaw || a.completedAtRaw,
           completedAtRaw: a.completedAtRaw,
-          completedDate: fmtDate(a.completedAtRaw),
-          completedTime: fmtTime(a.completedAtRaw),
+          completedDate: fmtDate(bookingAppointmentRaw || a.completedAtRaw),
+          completedTime: fmtTime(bookingAppointmentRaw || a.completedAtRaw),
           price: priceShare,
           currency,
           isSplitShare: uniqueTherapistCount > 1,
@@ -416,70 +523,198 @@ function extractCompletedRecords(bookings: Booking[]): CompletedServiceRecord[] 
 
     if (sessions.length > 0) {
       const sessFallbackShare = bookingTotal / sessions.length;
+      const bkAddons: any[] = Array.isArray(raw.addons) ? raw.addons : [];
+      const bkAddonPrice = num(raw.addon_price ?? b.addon_price);
+      const bkExtraMins = Number(raw.extra_minutes ?? b.extra_minutes ?? 0) || 0;
+      const bkExtraPrice = num(raw.price_for_extra_minutes ?? raw.extra_minutes_price);
+      const singleSess = sessions.length === 1;
+
+      // Compute raw session pools including services + add-ons + extra minutes, then reconcile to bookingTotal
+      const rawSessionPools = sessions.map((sess: any) => {
+        const sessServices: any[] = Array.isArray(sess.services) && sess.services.length > 0 ? sess.services : [];
+        const sumSvc = sessServices.reduce(
+          (acc, sv) => acc + num(sv.discounted_price ?? sv.total_price ?? sv.price ?? sv.base_price ?? sv.service_data?.price ?? sv.service_data?.base_price),
+          0,
+        );
+        const sessAddons: any[] = Array.isArray(sess.addons) && sess.addons.length > 0
+          ? sess.addons
+          : (singleSess ? bkAddons : []);
+        let sumAddons = sessAddons.reduce(
+          (acc, a) => acc + num(a?.discounted_price ?? a?.price ?? a?.base_price),
+          0,
+        );
+        if (sumAddons <= 0) {
+          sumAddons = num(sess.addons_price ?? (singleSess ? bkAddonPrice : 0));
+        }
+        let sumExtra = num(sess.discounted_extra_price ?? sess.price_for_extra_minutes ?? sess.extra_price);
+        if (sumExtra <= 0 && singleSess && bkExtraPrice > 0) {
+          sumExtra = bkExtraPrice;
+        }
+        const computedSum = sumSvc + sumAddons + sumExtra;
+        const sessTotal = num(sess.discounted_total_price ?? sess.total_amount ?? sess.session_price ?? sess.price);
+        if (computedSum > 0) return Math.max(computedSum, sessTotal);
+        return sessTotal > 0 ? sessTotal : sessFallbackShare;
+      });
+      const sumRawPools = rawSessionPools.reduce((a, c) => a + c, 0);
+      const scaleFactor = bookingTotal > 0 && sumRawPools > 0 ? bookingTotal / sumRawPools : 1;
+
       sessions.forEach((sess: any, sIdx: number) => {
-        const thName =
+        // Collect all unique therapists assigned to this session (primary, secondary, tertiary)
+        const sessTherapists: Array<{ key: string; name: string }> = [];
+        const seenTh = new Set<string>();
+        const pushTh = (nameRaw: string | null | undefined, idRaw: unknown) => {
+          const nm = String(nameRaw ?? '').trim();
+          const idStr = idRaw ? String(idRaw).trim() : '';
+          if ((!nm || nm === '—') && !idStr) return;
+          const display = nm && nm !== '—' ? nm : 'Unassigned Therapist';
+          const k = (idStr || display).toLowerCase();
+          if (seenTh.has(k)) return;
+          seenTh.add(k);
+          sessTherapists.push({ key: k, name: display });
+        };
+
+        const primaryName =
           extractTherapistName(sess.therapist_data, sess.therapist_name, sess.therapist) ||
           b.therapist_name ||
           'Unassigned Therapist';
-        const thId = String(sess.therapist_id || sess.therapist_data?.id || b.therapist_id || thName).toLowerCase();
+        pushTh(primaryName, sess.therapist_id || sess.therapist_data?.id || b.therapist_id);
+
+        const secName = extractTherapistName(
+          sess.secondary_therapist_data,
+          sess.secondary_therapist_name,
+          sess.secondary_therapist,
+        );
+        pushTh(secName, sess.secondary_therapist_id || sess.secondary_therapist_data?.id);
+
+        const terName = extractTherapistName(
+          sess.tertiary_therapist_data,
+          sess.tertiary_therapist_name,
+          sess.tertiary_therapist,
+        );
+        pushTh(terName, sess.tertiary_therapist_id || sess.tertiary_therapist_data?.id);
+
+        // If single-session booking and booking-level secondary/tertiary were not mirrored onto session, include them
+        if (sessions.length === 1) {
+          if (b.secondary_therapist_name && b.secondary_therapist_name !== '—') {
+            pushTh(b.secondary_therapist_name, b.secondary_therapist_id);
+          }
+          const rawTer = extractTherapistName(raw.tertiary_therapist_data, raw.tertiary_therapist_name, raw.tertiary_therapist);
+          if (rawTer && rawTer !== '—') {
+            pushTh(rawTer, raw.tertiary_therapist_id || raw.tertiary_therapist_data?.id);
+          }
+        }
+
+        if (sessTherapists.length === 0) {
+          sessTherapists.push({ key: 'unassigned therapist', name: 'Unassigned Therapist' });
+        }
+
+        const sessStartRaw = String(
+          sess.appointment_start || sess.start_time || bookingAppointmentRaw || bookingCompletedAt,
+        );
         const completedRaw = String(
-          sess.completed_at || sess.end_time || sess.session_end || sess.start_time || bookingCompletedAt,
+          sess.completed_at || sess.end_time || sess.session_end || sessStartRaw || bookingCompletedAt,
         );
         const sessServices: any[] = Array.isArray(sess.services) && sess.services.length > 0 ? sess.services : [];
-        const sessTotal = num(sess.total_amount ?? sess.session_price ?? sess.price);
+        const sessAddonsList: any[] = Array.isArray(sess.addons) && sess.addons.length > 0
+          ? sess.addons
+          : (singleSess ? bkAddons : []);
+        const sessAddonNames = sessAddonsList
+          .map((a: any) => String(a?.name || a?.addon_name || '').trim())
+          .filter(Boolean);
+        const sessExtraMinsVal = Number(sess.extra_minutes ?? (singleSess ? bkExtraMins : 0)) || 0;
+        const sessExtraPriceVal = num(sess.discounted_extra_price ?? sess.price_for_extra_minutes ?? sess.extra_price ?? (singleSess ? bkExtraPrice : 0));
+        const addonSuffix = sessAddonNames.length > 0 ? ` (+ ${sessAddonNames.join(', ')})` : '';
+        const extraSuffix = sessExtraMinsVal > 0 ? ` (+${sessExtraMinsVal}m extra)` : (sessExtraPriceVal > 0 ? ' (+ extra time)' : '');
+        const sessionPool = rawSessionPools[sIdx] * scaleFactor;
+        const thCount = Math.max(1, sessTherapists.length);
 
         if (sessServices.length > 0) {
           const explicitPrices = sessServices.map((sv) =>
-            num(sv.total_price ?? sv.price ?? sv.base_price ?? sv.service_data?.price ?? sv.service_data?.base_price),
+            num(sv.discounted_price ?? sv.total_price ?? sv.price ?? sv.base_price ?? sv.service_data?.price ?? sv.service_data?.base_price),
           );
           const sumExplicit = explicitPrices.reduce((a, c) => a + c, 0);
-          const pool = sessTotal > 0 ? sessTotal : sessFallbackShare;
 
           sessServices.forEach((sv, idx) => {
-            const svcName =
+            const baseSvcName =
               String(sv.service_data?.name || sv.service_name || sv.name || b.service_name || 'Service').trim();
-            const price = sumExplicit > 0 ? explicitPrices[idx] : pool / sessServices.length;
-            out.push({
-              key: `${b.id}-s${sIdx}-v${idx}`,
-              bookingId: b.id,
-              bookingNumber,
-              therapistKey: thId,
-              therapistName: thName,
-              branchName,
-              serviceName: svcName,
-              completedAtRaw: completedRaw,
-              completedDate: fmtDate(completedRaw),
-              completedTime: fmtTime(completedRaw),
-              price,
-              currency,
+            const svcName = idx === 0 ? `${baseSvcName}${addonSuffix}${extraSuffix}` : baseSvcName;
+            const svcPool = sumExplicit > 0 ? sessionPool * (explicitPrices[idx] / sumExplicit) : sessionPool / sessServices.length;
+            const perTherapistPrice = svcPool / thCount;
+            sessTherapists.forEach((th, tIdx) => {
+              out.push({
+                key: `${b.id}-s${sIdx}-v${idx}-t${tIdx}`,
+                bookingId: b.id,
+                bookingNumber,
+                therapistKey: th.key,
+                therapistName: th.name,
+                branchName,
+                serviceName: svcName,
+                appointmentDateRaw: sessStartRaw || bookingAppointmentRaw,
+                completedAtRaw: completedRaw,
+                completedDate: fmtDate(sessStartRaw || completedRaw),
+                completedTime: fmtTime(sessStartRaw || completedRaw),
+                price: perTherapistPrice,
+                currency,
+                isSplitShare: thCount > 1,
+              });
             });
           });
         } else {
-          const svcName = String(
+          const baseSvcName = String(
             sess.service_data?.name || sess.service_name || b.service_name || 'Service',
           ).trim();
-          out.push({
-            key: `${b.id}-s${sIdx}`,
-            bookingId: b.id,
-            bookingNumber,
-            therapistKey: thId,
-            therapistName: thName,
-            branchName,
-            serviceName: svcName,
-            completedAtRaw: completedRaw,
-            completedDate: fmtDate(completedRaw),
-            completedTime: fmtTime(completedRaw),
-            price: sessTotal > 0 ? sessTotal : sessFallbackShare,
-            currency,
+          const svcName = `${baseSvcName}${addonSuffix}${extraSuffix}`;
+          const perTherapistPrice = sessionPool / thCount;
+          sessTherapists.forEach((th, tIdx) => {
+            out.push({
+              key: `${b.id}-s${sIdx}-t${tIdx}`,
+              bookingId: b.id,
+              bookingNumber,
+              therapistKey: th.key,
+              therapistName: th.name,
+              branchName,
+              serviceName: svcName,
+              appointmentDateRaw: sessStartRaw || bookingAppointmentRaw,
+              completedAtRaw: completedRaw,
+              completedDate: fmtDate(sessStartRaw || completedRaw),
+              completedTime: fmtTime(sessStartRaw || completedRaw),
+              price: perTherapistPrice,
+              currency,
+              isSplitShare: thCount > 1,
+            });
           });
         }
       });
       continue;
     }
 
-    // No sessions array: use booking-level therapist + services array (or single service_name)
-    const thName = b.therapist_name && b.therapist_name !== '—' ? b.therapist_name : 'Unassigned Therapist';
-    const thKey = String(b.therapist_id || thName).toLowerCase();
+    // No sessions array: collect all unique booking-level therapists and divide price equally
+    const bookingTherapists: Array<{ key: string; name: string }> = [];
+    const seenBkTh = new Set<string>();
+    const pushBkTh = (nameRaw: string | null | undefined, idRaw: unknown) => {
+      const nm = String(nameRaw ?? '').trim();
+      const idStr = idRaw ? String(idRaw).trim() : '';
+      if ((!nm || nm === '—') && !idStr) return;
+      const display = nm && nm !== '—' ? nm : 'Unassigned Therapist';
+      const k = (idStr || display).toLowerCase();
+      if (seenBkTh.has(k)) return;
+      seenBkTh.add(k);
+      bookingTherapists.push({ key: k, name: display });
+    };
+
+    pushBkTh(b.therapist_name && b.therapist_name !== '—' ? b.therapist_name : 'Unassigned Therapist', b.therapist_id);
+    if (b.secondary_therapist_name && b.secondary_therapist_name !== '—') {
+      pushBkTh(b.secondary_therapist_name, b.secondary_therapist_id);
+    }
+    const rawTerName = extractTherapistName(raw.tertiary_therapist_data, raw.tertiary_therapist_name, raw.tertiary_therapist);
+    if (rawTerName && rawTerName !== '—') {
+      pushBkTh(rawTerName, raw.tertiary_therapist_id || raw.tertiary_therapist_data?.id);
+    }
+    if (bookingTherapists.length === 0) {
+      bookingTherapists.push({ key: 'unassigned therapist', name: 'Unassigned Therapist' });
+    }
+
+    const bkThCount = Math.max(1, bookingTherapists.length);
     const svcList = Array.isArray(b.services) && b.services.length > 0 ? b.services : [];
 
     if (svcList.length > 0) {
@@ -490,62 +725,54 @@ function extractCompletedRecords(bookings: Booking[]): CompletedServiceRecord[] 
 
       svcList.forEach((sv: any, idx: number) => {
         const svcName = String(sv.service_data?.name || sv.service_name || sv.name || b.service_name || 'Service').trim();
-        const price = sumExplicit > 0 ? explicitPrices[idx] : bookingTotal / svcList.length;
-        out.push({
-          key: `${b.id}-v${idx}`,
-          bookingId: b.id,
-          bookingNumber,
-          therapistKey: thKey,
-          therapistName: thName,
-          branchName,
-          serviceName: svcName,
-          completedAtRaw: bookingCompletedAt,
-          completedDate: fmtDate(bookingCompletedAt),
-          completedTime: fmtTime(bookingCompletedAt),
-          price,
-          currency,
+        const svcPool = sumExplicit > 0 && bookingTotal > 0
+          ? bookingTotal * (explicitPrices[idx] / sumExplicit)
+          : bookingTotal / svcList.length;
+        const perThPrice = svcPool / bkThCount;
+        bookingTherapists.forEach((th, tIdx) => {
+          out.push({
+            key: `${b.id}-v${idx}-t${tIdx}`,
+            bookingId: b.id,
+            bookingNumber,
+            therapistKey: th.key,
+            therapistName: th.name,
+            branchName,
+            serviceName: svcName,
+            appointmentDateRaw: bookingAppointmentRaw || bookingCompletedAt,
+            completedAtRaw: bookingCompletedAt,
+            completedDate: fmtDate(bookingAppointmentRaw || bookingCompletedAt),
+            completedTime: fmtTime(bookingAppointmentRaw || bookingCompletedAt),
+            price: perThPrice,
+            currency,
+            isSplitShare: bkThCount > 1,
+          });
         });
       });
     } else {
-      out.push({
-        key: `${b.id}-main`,
-        bookingId: b.id,
-        bookingNumber,
-        therapistKey: thKey,
-        therapistName: thName,
-        branchName,
-        serviceName: b.service_name || 'Service',
-        completedAtRaw: bookingCompletedAt,
-        completedDate: fmtDate(bookingCompletedAt),
-        completedTime: fmtTime(bookingCompletedAt),
-        price: bookingTotal,
-        currency,
-      });
-    }
-
-    // Secondary therapist (e.g., 4-hands / dual-therapist treatment)
-    if (b.secondary_therapist_name && b.secondary_therapist_name !== '—') {
-      const secKey = String(b.secondary_therapist_id || b.secondary_therapist_name).toLowerCase();
-      out.push({
-        key: `${b.id}-sec`,
-        bookingId: b.id,
-        bookingNumber,
-        therapistKey: secKey,
-        therapistName: b.secondary_therapist_name,
-        branchName,
-        serviceName: `${b.service_name || 'Service'} (Co-therapist)`,
-        completedAtRaw: bookingCompletedAt,
-        completedDate: fmtDate(bookingCompletedAt),
-        completedTime: fmtTime(bookingCompletedAt),
-        price: bookingTotal,
-        currency,
-        isCoTherapist: true,
+      const perThPrice = bookingTotal / bkThCount;
+      bookingTherapists.forEach((th, tIdx) => {
+        out.push({
+          key: `${b.id}-main-t${tIdx}`,
+          bookingId: b.id,
+          bookingNumber,
+          therapistKey: th.key,
+          therapistName: th.name,
+          branchName,
+          serviceName: b.service_name || 'Service',
+          appointmentDateRaw: bookingAppointmentRaw || bookingCompletedAt,
+          completedAtRaw: bookingCompletedAt,
+          completedDate: fmtDate(bookingAppointmentRaw || bookingCompletedAt),
+          completedTime: fmtTime(bookingAppointmentRaw || bookingCompletedAt),
+          price: perThPrice,
+          currency,
+          isSplitShare: bkThCount > 1,
+        });
       });
     }
   }
 
-  // Most recent first
-  out.sort((a, b) => String(b.completedAtRaw).localeCompare(String(a.completedAtRaw)));
+  // Most recent first (by appointment date)
+  out.sort((a, b) => String(b.appointmentDateRaw || b.completedAtRaw).localeCompare(String(a.appointmentDateRaw || a.completedAtRaw)));
   return out;
 }
 
@@ -631,7 +858,7 @@ export function EmployeesReportTab() {
     const brNorm = branchFilter.trim().toLowerCase();
 
     return allRecords.filter((r) => {
-      const k = dateKey(r.completedAtRaw);
+      const k = dateKey(r.appointmentDateRaw || r.completedAtRaw);
       if (fromDate && k && k < fromDate) return false;
       if (toDate && k && k > toDate) return false;
       if (brNorm && r.branchName.toLowerCase() !== brNorm) return false;

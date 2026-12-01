@@ -363,6 +363,55 @@ export default function BookingListPage() {
     });
   };
 
+  const getEffectiveTotalAmount = (b: Booking): number => {
+    const raw = (b.raw ?? {}) as Record<string, any>;
+    const rawTotal = parseFloat(String(b.total_amount || 0)) || 0;
+    const sessions = Array.isArray(b.sessions) ? b.sessions : [];
+    const firstSessSvc = Array.isArray((sessions[0] as any)?.services) ? (sessions[0] as any).services[0] : null;
+    const svcs = Array.isArray(b.services) ? b.services : [];
+    const sd = (raw.service_data ?? {}) as Record<string, any>;
+    const vd = (raw.voucher_data ?? {}) as Record<string, any>;
+
+    const isPkg = Boolean(
+      firstSessSvc?.package_id ||
+      firstSessSvc?.package_name ||
+      firstSessSvc?.package_price ||
+      (svcs[0] as any)?.package_id ||
+      (svcs[0] as any)?.package_name ||
+      (svcs[0] as any)?.package_price ||
+      sd.is_packaged_services ||
+      sd.package_id ||
+      vd.is_package ||
+      vd.package_id ||
+      String(b.service_name || '').toLowerCase().includes('package'),
+    );
+    if (!isPkg) return rawTotal;
+
+    const pkgPrice = parseFloat(String(
+      firstSessSvc?.package_price ??
+      (svcs[0] as any)?.package_price ??
+      vd.package_price ??
+      sd.package_price ??
+      raw.package_price ??
+      raw.base_price ??
+      raw.arrangement_price ??
+      0,
+    )) || 0;
+    const addonPrice = parseFloat(String(raw.addon_price ?? b.addon_price ?? 0)) || 0;
+    const extraPrice = parseFloat(String(raw.price_for_extra_minutes ?? raw.extra_minutes_price ?? 0)) || 0;
+    const discount = parseFloat(String(raw.discount ?? b.discount ?? 0)) || 0;
+
+    if (
+      pkgPrice > 0 &&
+      addonPrice > 0 &&
+      extraPrice === 0 &&
+      rawTotal >= pkgPrice + addonPrice - discount - 0.01
+    ) {
+      return Math.max(0, pkgPrice - discount);
+    }
+    return rawTotal;
+  };
+
   const getBookingFieldValue = (b: Booking, fieldId: string): string => {
     const raw = (b.raw ?? {}) as Record<string, any>;
     switch (fieldId) {
@@ -381,7 +430,7 @@ export default function BookingListPage() {
       case 'payment_gateway': return b.payment_gateway || b.payment_provider || '—';
       case 'payment_method': return b.payment_method || '—';
       case 'discount': return (parseFloat(String(b.discount || raw.discount || 0)) || 0).toFixed(3);
-      case 'total_amount': return (parseFloat(String(b.total_amount || 0)) || 0).toFixed(3);
+      case 'total_amount': return getEffectiveTotalAmount(b).toFixed(3);
       case 'currency': return b.currency || 'KWD';
       case 'payment_number': return b.payment_number || String(raw.payment_number || '—');
       case 'customer_name': return b.customer_name || '—';
@@ -965,7 +1014,7 @@ export default function BookingListPage() {
                     </span>
                   )}
                 </div>
-                <p className="font-bold text-sm text-primary">{parseFloat(b.total_amount).toFixed(3)} <span className="text-[11px] font-normal text-muted-foreground">{b.currency}</span></p>
+                <p className="font-bold text-sm text-primary">{getEffectiveTotalAmount(b).toFixed(3)} <span className="text-[11px] font-normal text-muted-foreground">{b.currency}</span></p>
               </div>
             </div>
             );
@@ -1078,7 +1127,7 @@ export default function BookingListPage() {
                   </div>
                   <div className="text-right">
                     <p className="font-extrabold text-sm text-primary">
-                      {parseFloat(b.total_amount).toFixed(3)}{' '}
+                      {getEffectiveTotalAmount(b).toFixed(3)}{' '}
                       <span className="text-[10px] font-normal text-muted-foreground">{b.currency}</span>
                     </p>
                   </div>
@@ -1200,7 +1249,7 @@ export default function BookingListPage() {
                       </span>
                     </td>
                     <td className="pl-4 pr-6 sm:pr-8 py-3 text-right">
-                      <p className="font-bold text-sm text-primary whitespace-nowrap">{parseFloat(b.total_amount).toFixed(3)}</p>
+                      <p className="font-bold text-sm text-primary whitespace-nowrap">{getEffectiveTotalAmount(b).toFixed(3)}</p>
                       <p className="text-[11px] text-muted-foreground">{b.currency}</p>
                     </td>
                   </tr>
