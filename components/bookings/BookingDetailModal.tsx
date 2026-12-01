@@ -34,12 +34,19 @@ export function BookingDetailModal({ bookingId, token, onClose, onSuccess, lockC
     try {
       const rawToken = token || (typeof window !== 'undefined' ? localStorage.getItem('ush_access_token') ?? '' : '');
       const clean = rawToken.replace(/^(Bearer\s+)+/i, '').trim();
-      const res = await authedFetch(`/booknpay/api/v1/bookings/${bookingId}/`, {
+      let res = await authedFetch(`/booknpay/api/v1/bookings/${bookingId}/`, {
         headers: clean ? { Authorization: `Bearer ${clean}`, Accept: 'application/json' } : { Accept: 'application/json' },
       });
+      if (res.status === 429) {
+        const retrySec = Math.min(3, Math.max(1, parseInt(res.headers.get('Retry-After') || '1', 10) || 1));
+        await new Promise((resolve) => setTimeout(resolve, retrySec * 1000));
+        res = await authedFetch(`/booknpay/api/v1/bookings/${bookingId}/`, {
+          headers: clean ? { Authorization: `Bearer ${clean}`, Accept: 'application/json' } : { Accept: 'application/json' },
+        });
+      }
       const json = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const d = json.detail ?? json.message ?? json.error ?? `Error ${res.status}`;
+        const d = json.error?.message ?? json.detail ?? json.message ?? json.error ?? `Error ${res.status}`;
         throw new Error(typeof d === 'string' ? d : JSON.stringify(d));
       }
       setBooking(normalise((json.data ?? json) as Record<string, unknown>));
@@ -83,6 +90,13 @@ export function BookingDetailModal({ bookingId, token, onClose, onSuccess, lockC
           <>
             <AlertCircle className="h-8 w-8 text-rose-500" />
             <p className="text-center text-sm text-rose-600">{error}</p>
+            <button
+              type="button"
+              onClick={() => void load()}
+              className="mt-1 rounded-xl bg-primary px-4 py-1.5 text-xs font-bold text-primary-foreground hover:opacity-90 transition cursor-pointer"
+            >
+              Retry
+            </button>
           </>
         ) : (
           <>
