@@ -2731,6 +2731,7 @@ export function NewAppointmentBookingModal({
           service_category: sv.category ?? '',
           base_price: homeService ? fmt(p) : fmt(sv.base_price),
           arrangement_price: fmt(p),
+          base_duration: sv.duration_minutes ?? 60,
           duration_minutes: sv.duration_minutes ?? 60,
           ...(svExtraMins > 0 ? { extra_minutes: svExtraMins, extra_price: fmt(svExtraPrice) } : {}),
           ...(sv.package_id ? { package_id: sv.package_id } : {}),

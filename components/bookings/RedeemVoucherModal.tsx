@@ -3240,6 +3240,7 @@ export function RedeemVoucherModal({
           service_name: sv.name,
           service_category: sv.category ?? '',
           base_price: fmt(sv.base_price),
+          base_duration: sv.duration_minutes ?? 60,
           duration_minutes: sv.duration_minutes ?? 60,
           ...(pkgInfo ? { package_id: pkgInfo.id } : {}),
         })),

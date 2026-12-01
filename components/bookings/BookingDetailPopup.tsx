@@ -2786,10 +2786,9 @@ function BookingDetailPopupContent({
       detail?.voucher_data ||
       (booking.raw as any)?.voucher_data ||
       physicalItems.length > 0 ||
-      isPackageVoucherOrBooking ||
-      multiGiftServices.length > 1
+      isPackageVoucherOrBooking
     );
-  }, [isGiftVoucherBooking, detail, booking.raw, physicalItems.length, isPackageVoucherOrBooking, multiGiftServices.length]);
+  }, [isGiftVoucherBooking, detail, booking.raw, physicalItems.length, isPackageVoucherOrBooking]);
 
   const packageServicesList = useMemo(() => {
     // 0. If packageIncludedServices exists, use it!
@@ -4505,7 +4504,7 @@ function BookingDetailPopupContent({
                       {physicalItems.length > 0 && (
                         <div className="space-y-2">
                           {physicalItems.map((item, i) => (
-                            <div key={item.id || i} className="flex items-center gap-3 rounded-2xl border border-border/60 bg-card p-3.5 shadow-2xs">
+                            <div key={`${item.id || 'phys'}-${i}`} className="flex items-center gap-3 rounded-2xl border border-border/60 bg-card p-3.5 shadow-2xs">
                               {item.image && (
                                 <img
                                   src={item.image}
@@ -4575,7 +4574,7 @@ function BookingDetailPopupContent({
                               <div className="space-y-1.5">
                                 {packageIncludedServices.map((inc, idx) => (
                                   <div
-                                    key={inc.id || `inc-svc-${idx}`}
+                                    key={`${inc.id || 'inc-svc'}-${idx}`}
                                     className="flex items-center justify-between rounded-xl border border-border/40 bg-muted/20 px-3 py-2 text-xs"
                                   >
                                     <div className="flex items-center gap-2.5 min-w-0">
@@ -4608,7 +4607,7 @@ function BookingDetailPopupContent({
                               <div className="space-y-1.5">
                                 {packageIncludedAddons.map((addon, idx) => (
                                   <div
-                                    key={addon.id || `inc-addon-${idx}`}
+                                    key={`${addon.id || 'inc-addon'}-${idx}`}
                                     className="flex items-center justify-between rounded-xl border border-border/40 bg-muted/20 px-3 py-2 text-xs"
                                   >
                                     <div className="flex items-center gap-2.5 min-w-0">
@@ -4636,7 +4635,7 @@ function BookingDetailPopupContent({
                         <div className="space-y-3">
                           {multiGiftServices.map((sv, idx) => (
                             <div
-                              key={sv.id || `multi-svc-${idx}`}
+                              key={`${sv.id || 'multi-svc'}-${idx}`}
                               className="rounded-2xl border border-border/60 bg-card p-4 sm:p-5 shadow-2xs space-y-2.5"
                             >
                               <div className="flex items-start justify-between gap-2">
@@ -4716,7 +4715,7 @@ function BookingDetailPopupContent({
                       const isSessionLocked = unlockedSessionIndices.size > 0 && !unlockedSessionIndices.has(sessIdx);
                       return (
                       <div
-                        key={sess.id}
+                        key={`${sess.id || 'sess'}-${sessIdx}`}
                         role={!isSessionLocked && (sess.raw?.session_id || canChangeTherapist) ? 'button' : undefined}
                         tabIndex={!isSessionLocked && (sess.raw?.session_id || canChangeTherapist) ? 0 : undefined}
                         onClick={() => {
