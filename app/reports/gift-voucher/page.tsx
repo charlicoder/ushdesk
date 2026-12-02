@@ -1,16 +1,17 @@
 'use client';
 
 import React, { useState } from 'react';
-import { Gift, UserCheck } from 'lucide-react';
+import { Gift, Package, Scissors } from 'lucide-react';
 import { DashboardShell } from '@/components/dashboard/shell';
 import { PageHeader } from '@/components/dashboard/page-header';
 import { cn } from '@/lib/utils';
 import { VoucherSalesReportTab } from '@/components/reports/VoucherSalesReportTab';
-import { EmployeesReportTab } from '@/components/reports/EmployeesReportTab';
+import { VoucherProductSalesTab } from '@/components/reports/VoucherProductSalesTab';
+import { VoucherServiceSalesTab } from '@/components/reports/VoucherServiceSalesTab';
 
 // ── Extensible Tab Registry (add future report tabs here) ─────────────────────
 
-type ReportTabId = 'voucher-sales' | 'employees';
+type ReportTabId = 'voucher-sales' | 'product-sales' | 'service-sales';
 
 interface ReportTabConfig {
   id: ReportTabId;
@@ -20,7 +21,8 @@ interface ReportTabConfig {
 
 const REPORT_TABS: ReportTabConfig[] = [
   { id: 'voucher-sales', label: 'Voucher Sales Report', Icon: Gift },
-  { id: 'employees',     label: 'Employees Report',     Icon: UserCheck },
+  { id: 'product-sales', label: 'Product Sales',        Icon: Package },
+  { id: 'service-sales', label: 'Service Sales',        Icon: Scissors },
 ];
 
 // ── Page ───────────────────────────────────────────────────────────────────────
@@ -32,8 +34,8 @@ export default function GiftVoucherReportPage() {
     <DashboardShell>
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <PageHeader
-          title="Gift Voucher & Operational Reports"
-          subtitle="Comprehensive reporting for gift voucher sales, redemptions, and therapist completed services"
+          title="Gift Voucher Report"
+          subtitle="Comprehensive reporting for gift voucher sales, product sales, and digital & physical voucher service sales"
         />
       </div>
 
@@ -60,7 +62,8 @@ export default function GiftVoucherReportPage() {
       {/* Active Tab Content */}
       <div className="mt-5">
         {activeTab === 'voucher-sales' && <VoucherSalesReportTab />}
-        {activeTab === 'employees' && <EmployeesReportTab />}
+        {activeTab === 'product-sales' && <VoucherProductSalesTab />}
+        {activeTab === 'service-sales' && <VoucherServiceSalesTab />}
       </div>
     </DashboardShell>
   );
