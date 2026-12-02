@@ -8,6 +8,7 @@ import {
 import { cn } from '@/lib/utils';
 import { authedFetch } from '@/lib/authedFetch';
 import { voucherBranchName, normalizeBranchName } from '@/lib/branches';
+import { formatReportDate } from '@/lib/reportDate';
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -370,7 +371,7 @@ export function VoucherProductSalesTab() {
       headers.map(esc).join(','),
       ...filteredRows.map((r) =>
         [
-          r.activationKey || '—',
+          formatReportDate(r.activationKey || r.activationRaw),
           r.voucherNumber,
           r.branchName,
           r.productName,

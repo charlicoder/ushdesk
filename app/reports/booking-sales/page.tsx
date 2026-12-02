@@ -384,6 +384,8 @@ function expandCompletedBookings(bookings: Booking[]): SalesLineRow[] {
 
   for (const b of bookings) {
     if (String(b.status ?? '').toLowerCase().trim() !== 'completed') continue;
+    const payStatus = String(b.payment_status ?? (b.raw as Record<string, any> | undefined)?.payment_status ?? '').toLowerCase().trim();
+    if (payStatus !== 'success') continue;
 
     const raw = (b.raw ?? {}) as Record<string, any>;
     const dIso = dateKey(b.appointment_start || b.created_at);
@@ -838,6 +840,7 @@ export default function BookingSalesReportPage() {
           page: String(p),
           page_size: '100',
           status: 'completed',
+          payment_status: 'success',
           from_date: startIso,
           to_date: endIso,
         });
@@ -915,6 +918,11 @@ export default function BookingSalesReportPage() {
   useEffect(() => {
     setPage(1);
   }, [filters, search, startIso, endIso, pageSize]);
+
+  const uniqueBookingCount = useMemo(
+    () => new Set(filteredRows.map((r) => r.bookingId)).size,
+    [filteredRows],
+  );
 
   // Pagination
   const totalPages = Math.max(1, Math.ceil(filteredRows.length / pageSize));
@@ -1640,7 +1648,7 @@ export default function BookingSalesReportPage() {
               <tfoot>
                 <tr className="border-t-2 border-[#333333] bg-[#F6F6F6] text-[13px] font-bold text-[#111111]">
                   <td colSpan={7} className="py-2.5 px-2.5">
-                    Grand Total ({filteredRows.length.toLocaleString()} items)
+                    Grand Total ({uniqueBookingCount.toLocaleString()} bookings · {filteredRows.length.toLocaleString()} line items)
                   </td>
                   <td className="py-2.5 px-2.5 text-right tabular-nums">
                     {fmtQty(grandTotals.qty)}

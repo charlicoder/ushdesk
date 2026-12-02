@@ -7,6 +7,7 @@ import {
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { voucherBranchName, normalizeBranchName } from '@/lib/branches';
+import { formatReportDate } from '@/lib/reportDate';
 
 export type VoucherSalesPeriod = 'daily' | 'weekly' | 'monthly' | 'custom';
 type StatusKey = 'active' | 'redeemed' | 'scheduled';
@@ -82,8 +83,7 @@ const dateKey = (raw: string | null | undefined): string => {
   const d = new Date(s.includes('T') ? s : s.replace(' ', 'T'));
   return isNaN(d.getTime()) ? s.slice(0, 10) : d.toLocaleDateString('en-CA', { timeZone: TZ });
 };
-const prettyDate = (iso: string) =>
-  new Date(iso + 'T00:00:00Z').toLocaleDateString('en-GB', { timeZone: 'UTC', weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' });
+const prettyDate = (iso: string) => formatReportDate(iso);
 
 const num = (v: unknown) => { const n = parseFloat(String(v ?? 0)); return isNaN(n) ? 0 : n; };
 const kwd = (n: number) => n.toFixed(3);

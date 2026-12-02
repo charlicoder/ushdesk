@@ -1,6 +1,7 @@
 'use client';
 
 import { kuwaitDateString } from '@/lib/datetime';
+import { formatReportDate } from '@/lib/reportDate';
 import { useMemo, useState } from 'react';
 import { ScrollText, Download, ChevronLeft, ChevronRight, ArrowDownCircle, ArrowUpCircle, Rows3 } from 'lucide-react';
 import { DashboardShell } from '@/components/dashboard/shell';
@@ -82,7 +83,7 @@ export default function GeneralLedgerPage() {
     const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
     const rows = [
       ['Date', 'Entry', 'Account Code', 'Account', 'Description', 'Debit', 'Credit', 'Balance'],
-      ...lines.map((l) => [l.date, l.entry_name, l.account_code, l.account_name, l.description, l.debit, l.credit, l.balance]),
+      ...lines.map((l) => [formatReportDate(l.date), l.entry_name, l.account_code, l.account_name, l.description, l.debit, l.credit, l.balance]),
     ];
     const blob = new Blob([rows.map((r) => r.map(esc).join(',')).join('\n')], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);

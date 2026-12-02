@@ -44,6 +44,7 @@ import {
 } from "@/components/bookings/BookingDetailPopup";
 import { BookingSalesReportModal, type BookingSalesPeriod } from '@/components/bookings/BookingSalesReportModal';
 import { getAssignedBranchId, getAssignedBranchName } from '@/lib/branchScope';
+import { formatReportDate } from '@/lib/reportDate';
 
 type ExportReportFormat = 'xlsx' | 'csv';
 type BookingFieldCategory = 'General' | 'Service' | 'Financial' | 'Parties' | 'Audit';
@@ -416,7 +417,7 @@ export default function BookingListPage() {
     const raw = (b.raw ?? {}) as Record<string, any>;
     switch (fieldId) {
       case 'booking_number': return b.booking_number || b.id.slice(0, 8);
-      case 'appointment_date': return formatDate(b.appointment_start);
+      case 'appointment_date': return formatReportDate(b.appointment_start);
       case 'appointment_time': return `${formatTime(b.appointment_start)} - ${formatTime(b.appointment_end)}`;
       case 'branch_name': return b.branch_name || '—';
       case 'booking_type': return b.booking_type || '—';
@@ -435,7 +436,7 @@ export default function BookingListPage() {
       case 'payment_number': return b.payment_number || String(raw.payment_number || '—');
       case 'customer_name': return b.customer_name || '—';
       case 'customer_phone': return b.customer_phone || '—';
-      case 'created_at': return b.created_at ? formatDateTime(b.created_at) : '—';
+      case 'created_at': return formatReportDate(b.created_at);
       case 'booking_id': return b.id;
       default: return '—';
     }

@@ -51,27 +51,16 @@ interface FieldDef {
   getValue: (c: ExportableCustomer) => string;
 }
 
+import { formatReportDate } from '@/lib/reportDate';
+
 const KUWAIT_TZ = 'Asia/Kuwait';
 
 function fmtDate(raw: string | null): string {
-  if (!raw) return '';
-  const d = new Date(raw);
-  if (isNaN(d.getTime())) return raw;
-  return d.toLocaleDateString('en-CA', { timeZone: KUWAIT_TZ });
+  return formatReportDate(raw, '');
 }
 
 function fmtDateTime(raw: string | null): string {
-  if (!raw) return '';
-  const d = new Date(raw);
-  if (isNaN(d.getTime())) return raw;
-  return d.toLocaleString('en-GB', {
-    timeZone: KUWAIT_TZ,
-    year: 'numeric',
-    month: 'short',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  return formatReportDate(raw, '');
 }
 
 const DEFAULT_FIELDS: FieldDef[] = [

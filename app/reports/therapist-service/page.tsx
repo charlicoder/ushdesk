@@ -35,6 +35,7 @@ import { cn } from '@/lib/utils';
 import { authedFetch } from '@/lib/authedFetch';
 import { normalise, extractTherapistName, type Booking } from '@/components/bookings/BookingDetailPopup';
 import { normalizeBranchName } from '@/lib/branches';
+import { formatReportDate } from '@/lib/reportDate';
 
 // ── Types & Constants ──────────────────────────────────────────────────────────
 
@@ -177,13 +178,7 @@ const fmtTimeKw = (raw: string | null | undefined): string => {
     : d.toLocaleTimeString('en-US', { timeZone: TZ, hour: '2-digit', minute: '2-digit', hour12: true });
 };
 
-const fmtDateHeading = (iso: string): string => {
-  if (!iso || iso.length < 10) return iso || '—';
-  const d = new Date(iso.slice(0, 10) + 'T12:00:00Z');
-  return isNaN(d.getTime())
-    ? iso
-    : d.toLocaleDateString('en-GB', { timeZone: 'UTC', weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' });
-};
+const fmtDateHeading = (iso: string): string => formatReportDate(iso);
 
 function isPackageBookingRecord(b: Booking): boolean {
   const raw = (b.raw ?? {}) as Record<string, any>;
@@ -993,6 +988,8 @@ export default function TherapistServiceReportPage() {
     const rows = rowsToExport ?? therapistMetrics;
     if (rows.length === 0) return;
     const headers = [
+      'From Date',
+      'To Date',
       'Therapist',
       'Branches',
       'Completed (KWD)',
@@ -1012,10 +1009,14 @@ export default function TherapistServiceReportPage() {
       const s = String(v ?? '');
       return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
     };
+    const fromFormatted = fromDate ? formatReportDate(fromDate) : 'All';
+    const toFormatted = formatReportDate(toDate || today);
     const lines = [
       headers.map(esc).join(','),
       ...rows.map((t) =>
         [
+          fromFormatted,
+          toFormatted,
           t.therapistName,
           t.branches.join(' / '),
           kwd(t.completedRevenue),

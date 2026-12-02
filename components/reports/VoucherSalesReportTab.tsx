@@ -11,6 +11,7 @@ import {
 import { cn } from '@/lib/utils';
 import { authedFetch } from '@/lib/authedFetch';
 import { voucherBranchName, normalizeBranchName } from '@/lib/branches';
+import { formatReportDate } from '@/lib/reportDate';
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -821,10 +822,10 @@ export function VoucherSalesReportTab() {
       case 'recipient_name':   return personName(v.recipient_data || v.recipient_details, v.gift_to) || '—';
       case 'recipient_phone':  return personPhone(v.recipient_data || v.recipient_details, v.recipient_phone) || '—';
       case 'referred_by':      return r.referrer || 'Direct';
-      case 'activation_date':  return fmtDateTime(r.activationRaw);
-      case 'created_at':       return fmtDateTime(v.created_at);
-      case 'redeemed_at':      return fmtDateTime(v.redeemed_at);
-      case 'expire_date':      return fmtDateTime(v.expire_date);
+      case 'activation_date':  return formatReportDate(r.activationRaw);
+      case 'created_at':       return formatReportDate(v.created_at);
+      case 'redeemed_at':      return formatReportDate(v.redeemed_at);
+      case 'expire_date':      return formatReportDate(v.expire_date);
       case 'created_by':       return String(v.created_by_name || v.created_by_user_data?.name || '—');
       default:                 return '—';
     }

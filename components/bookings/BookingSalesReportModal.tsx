@@ -8,6 +8,7 @@ import {
 import { cn } from '@/lib/utils';
 import { authedFetch } from '@/lib/authedFetch';
 import { normalise, type Booking } from '@/components/bookings/BookingDetailPopup';
+import { formatReportDate } from '@/lib/reportDate';
 
 export type BookingSalesPeriod = 'daily' | 'weekly' | 'monthly' | 'custom';
 type StatusGroup = 'confirmed' | 'in_progress' | 'completed' | 'pending' | 'cancelled' | 'no_show' | 'parked';
@@ -59,15 +60,8 @@ const dateKey = (raw: string | null | undefined): string => {
   const d = new Date(s.includes('T') ? s : s.replace(' ', 'T'));
   return isNaN(d.getTime()) ? s.slice(0, 10) : d.toLocaleDateString('en-CA', { timeZone: TZ });
 };
-const prettyDate = (iso: string) =>
-  new Date(iso + 'T00:00:00Z').toLocaleDateString('en-GB', { timeZone: 'UTC', weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' });
-const fmtDateTime = (raw: string | null | undefined) => {
-  if (!raw) return '—';
-  const d = new Date(String(raw));
-  return isNaN(d.getTime())
-    ? String(raw)
-    : d.toLocaleString('en-GB', { timeZone: TZ, dateStyle: 'medium', timeStyle: 'short' });
-};
+const prettyDate = (iso: string) => formatReportDate(iso);
+const fmtDateTime = (raw: string | null | undefined) => formatReportDate(raw);
 
 const num = (v: unknown) => { const n = parseFloat(String(v ?? 0)); return isNaN(n) ? 0 : n; };
 const kwd = (n: number) => n.toFixed(3);

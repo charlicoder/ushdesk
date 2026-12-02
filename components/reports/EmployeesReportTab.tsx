@@ -10,6 +10,7 @@ import { cn } from '@/lib/utils';
 import { authedFetch } from '@/lib/authedFetch';
 import { normalise, extractTherapistName, type Booking } from '@/components/bookings/BookingDetailPopup';
 import { normalizeBranchName } from '@/lib/branches';
+import { formatReportDate } from '@/lib/reportDate';
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -70,11 +71,7 @@ const dateKey = (raw: string | null | undefined): string => {
 };
 
 const fmtDate = (raw: string | null | undefined): string => {
-  if (!raw) return '—';
-  const d = new Date(String(raw));
-  return isNaN(d.getTime())
-    ? String(raw).slice(0, 10)
-    : d.toLocaleDateString('en-GB', { timeZone: TZ, day: '2-digit', month: 'short', year: 'numeric' });
+  return formatReportDate(raw);
 };
 
 const fmtTime = (raw: string | null | undefined): string => {

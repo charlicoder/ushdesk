@@ -1,6 +1,7 @@
 'use client';
 
 import { DEFAULT_TIMEZONE as KUWAIT_TZ, kuwaitDateString } from '@/lib/datetime';
+import { formatReportDate } from '@/lib/reportDate';
 import React, { useMemo, useState, useEffect, useCallback } from 'react';
 import Link from 'next/link';
 import {
@@ -1518,7 +1519,7 @@ export default function RefundsPage() {
     ];
     const rows = displayItems.map((r) => [
       r.refund_number,
-      formatDateTime(r.created_at),
+      formatReportDate(r.created_at),
       r.status,
       r.refund_type,
       r.refund_method,
