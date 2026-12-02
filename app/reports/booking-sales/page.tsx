@@ -480,10 +480,119 @@ function expandCompletedBookings(bookings: Booking[]): SalesLineRow[] {
       total: number;
       durationMinutes?: number;
     };
+    type SubItem = {
+      label: string;
+      weight: number;
+      durationMinutes?: number;
+    };
     const pieces: SplitPiece[] = [];
 
-    // 1. Prefer authoritative persisted completion ledger (already 1 entry per session × therapist,
-    //    with services + add-ons + extra minutes reconciled to bookingTotal and split equally across co-therapists)
+    // Build booking-wide catalog price maps (services & add-ons) for exact proportional splitting
+    const resolveSvcCatalogPrice = (sv: any): number => {
+      const sd = sv?.service_data ?? {};
+      const pkgCarrier = num(sv?.package_price) || pkgBasePrice || bookingTotal;
+      const sdBase = num(sd?.base_price ?? sd?.price ?? sv?.original_base_price);
+      if (sdBase > 0 && (!isPackage || pkgCarrier <= 0 || Math.abs(sdBase - pkgCarrier) > 0.005)) {
+        return sdBase;
+      }
+      const arrPrices: any[] = Array.isArray(sd?.arrangement_prices) ? sd.arrangement_prices : [];
+      const nonCouple = arrPrices
+        .filter((ap) => num(ap?.price) > 0 && String(ap?.arrangement_type ?? '').toLowerCase() !== 'couple_room')
+        .map((ap) => num(ap?.price));
+      const allPos = arrPrices.filter((ap) => num(ap?.price) > 0).map((ap) => num(ap?.price));
+      if (nonCouple.length > 0) return Math.min(...nonCouple);
+      if (allPos.length > 0) return Math.min(...allPos);
+      const rawSvPrice = num(sv?.discounted_price ?? sv?.total_price ?? sv?.base_price ?? sv?.price);
+      if (sdBase > 0) return sdBase;
+      return rawSvPrice;
+    };
+
+    const serviceCatMap = new Map<string, number>();
+    const addonCatMap = new Map<string, number>();
+    const registerCatalogFromSvc = (sv: any) => {
+      if (!sv || typeof sv !== 'object') return;
+      const cp = resolveSvcCatalogPrice(sv);
+      if (cp > 0) {
+        const sid = String(sv?.service_id ?? sv?.id ?? sv?.service_data?.id ?? '').trim().toLowerCase();
+        const sname = String(sv?.service_data?.name ?? sv?.service_name ?? sv?.name ?? '').trim().toLowerCase();
+        if (sid && !serviceCatMap.has(sid)) serviceCatMap.set(sid, cp);
+        if (sname && !serviceCatMap.has(sname)) serviceCatMap.set(sname, cp);
+      }
+      const caList: any[] = Array.isArray(sv?.service_data?.addons) ? sv.service_data.addons : [];
+      for (const ca of caList) {
+        const ap = num(ca?.price ?? ca?.base_price);
+        if (ap <= 0) continue;
+        const aid = String(ca?.id ?? ca?.addon_id ?? '').trim().toLowerCase();
+        const aname = String(ca?.name ?? ca?.addon_name ?? '').trim().toLowerCase();
+        if (aid && !addonCatMap.has(aid)) addonCatMap.set(aid, ap);
+        if (aname && !addonCatMap.has(aname)) addonCatMap.set(aname, ap);
+      }
+    };
+
+    for (const s of sessionsArr) {
+      const sList: any[] = Array.isArray(s?.services) ? s.services : [];
+      for (const sv of sList) registerCatalogFromSvc(sv);
+      const sAdList: any[] = Array.isArray(s?.addons) ? s.addons : [];
+      for (const a of sAdList) {
+        const ap = num(a?.original_price ?? a?.price ?? a?.base_price);
+        if (ap <= 0) continue;
+        const aid = String(a?.addon_id ?? a?.id ?? '').trim().toLowerCase();
+        const aname = String(a?.name ?? a?.addon_name ?? '').trim().toLowerCase();
+        if (aid && !addonCatMap.has(aid)) addonCatMap.set(aid, ap);
+        if (aname && !addonCatMap.has(aname)) addonCatMap.set(aname, ap);
+      }
+    }
+    for (const sv of rawSvcs) registerCatalogFromSvc(sv);
+    if (raw.service_data) registerCatalogFromSvc({ service_data: raw.service_data });
+
+    const emitSubItemPieces = (
+      keyPrefix: string,
+      therapistName: string,
+      poolTotal: number,
+      subItems: SubItem[],
+      fallbackDuration?: number,
+    ) => {
+      const target = round3(Math.max(0, poolTotal));
+      if (subItems.length === 0) {
+        pieces.push({
+          keySuffix: `${keyPrefix}-i0`,
+          therapistName,
+          descriptionLines: [String(b.service_name || 'Spa Service').trim()],
+          total: target,
+          durationMinutes: fallbackDuration,
+        });
+        return;
+      }
+      if (subItems.length === 1) {
+        pieces.push({
+          keySuffix: `${keyPrefix}-i0`,
+          therapistName,
+          descriptionLines: [subItems[0].label],
+          total: target,
+          durationMinutes: subItems[0].durationMinutes ?? fallbackDuration,
+        });
+        return;
+      }
+      const wSum = subItems.reduce((acc, it) => acc + (it.weight > 0 ? it.weight : 0), 0);
+      let remaining = target;
+      subItems.forEach((it, idx) => {
+        const isLast = idx === subItems.length - 1;
+        const share = isLast
+          ? round3(Math.max(0, remaining))
+          : round3(wSum > 0 ? target * ((it.weight > 0 ? it.weight : 0) / wSum) : target / subItems.length);
+        remaining = round3(remaining - share);
+        pieces.push({
+          keySuffix: `${keyPrefix}-i${idx}`,
+          therapistName,
+          descriptionLines: [it.label],
+          total: share,
+          durationMinutes: it.durationMinutes,
+        });
+      });
+    };
+
+    // 1. Prefer authoritative persisted completion ledger (1 entry per session × therapist),
+    //    then split each entry into individual line items for every service, add-on, and extra minutes
     const persistedLedger: any[] = Array.isArray(raw.completed_therapist_services)
       ? raw.completed_therapist_services
       : [];
@@ -504,71 +613,75 @@ function expandCompletedBookings(bookings: Booking[]): SalesLineRow[] {
         const entryAddons: any[] = Array.isArray(entry?.addons) ? entry.addons : [];
         const extraMins = Number(entry?.extra_minutes ?? 0) || 0;
         const extraPrice = num(entry?.extra_minutes_price);
+        const isEntryPkg = Boolean(entry?.is_package || isPackage);
+        const entryTotal = round3(num(entry?.total_price) * ledgerScale);
 
-        const svcNames = entrySvcs
-          .map((sv: any) => String(sv?.name || '').trim())
-          .filter(Boolean);
-        const addonNames = entryAddons
-          .map((a: any) => String(a?.name || '').trim())
-          .filter(Boolean);
+        const subItems: SubItem[] = [];
 
-        let lines: string[];
-        if (entry?.is_package && (entry?.package_name || packageName)) {
-          const pName = String(entry?.package_name || packageName).trim();
-          const joinedSvcs = svcNames.join(' + ');
-          lines = [
-            joinedSvcs && joinedSvcs.toLowerCase() !== pName.toLowerCase()
-              ? `${pName} — ${joinedSvcs}`
-              : pName,
-          ];
+        if (entrySvcs.length > 0) {
+          for (const sv of entrySvcs) {
+            const svName = String(sv?.name || '').trim() || String(b.service_name || 'Spa Service').trim();
+            const svId = String(sv?.service_id ?? sv?.id ?? '').trim().toLowerCase();
+            const catPrice = serviceCatMap.get(svId) ?? serviceCatMap.get(svName.toLowerCase()) ?? 0;
+            const explicitPrice = num(sv?.price);
+            const weight = isEntryPkg
+              ? (catPrice > 0 ? catPrice : explicitPrice)
+              : (explicitPrice > 0 ? explicitPrice : catPrice);
+            const label =
+              itemCategory === 'course' && courseName
+                ? `${courseName} — ${svName}`
+                : svName;
+            subItems.push({
+              label,
+              weight,
+              durationMinutes: Number(sv?.duration_minutes ?? 0) || undefined,
+            });
+          }
         } else {
-          const baseNames = svcNames.length > 0 ? svcNames : [String(b.service_name || 'Spa Service').trim()];
-          lines =
-            itemCategory === 'course' && courseName
-              ? baseNames.map((n, i) => (i === 0 ? `${courseName} — ${n}` : n))
-              : [...baseNames];
-        }
-        if (addonNames.length > 0) {
-          lines.push(`+ Add-ons: ${addonNames.join(', ')}`);
-        }
-        if (extraMins > 0) {
-          lines.push(`+ Extra Time (+${extraMins}m)`);
-        } else if (extraPrice > 0) {
-          lines.push('+ Extra Time');
+          const fallbackName = String(entry?.package_name || packageName || b.service_name || 'Spa Service').trim();
+          subItems.push({
+            label: fallbackName,
+            weight: num(entry?.services_price) || entryTotal,
+            durationMinutes: Number(entry?.duration_minutes ?? 0) || undefined,
+          });
         }
 
-        pieces.push({
-          keySuffix: `ledger-${idx}`,
-          therapistName: thFirst,
-          descriptionLines: lines,
-          total: round3(num(entry?.total_price) * ledgerScale),
-          durationMinutes: Number(entry?.duration_minutes ?? 0) || undefined,
-        });
+        for (const a of entryAddons) {
+          const adName = String(a?.name || a?.addon_name || '').trim();
+          if (!adName) continue;
+          const adId = String(a?.addon_id ?? a?.id ?? '').trim().toLowerCase();
+          const explicitPrice = num(a?.price);
+          const catPrice = addonCatMap.get(adId) ?? addonCatMap.get(adName.toLowerCase()) ?? 0;
+          const weight = explicitPrice > 0 ? explicitPrice : catPrice;
+          subItems.push({
+            label: `${adName} (Add-on)`,
+            weight,
+            durationMinutes: Number(a?.duration_minutes ?? 0) || undefined,
+          });
+        }
+
+        if (extraMins > 0 || extraPrice > 0) {
+          subItems.push({
+            label: extraMins > 0 ? `Extra Minutes (+${extraMins}m)` : 'Extra Minutes',
+            weight: extraPrice > 0 ? extraPrice : extraMins,
+            durationMinutes: extraMins > 0 ? extraMins : undefined,
+          });
+        }
+
+        emitSubItemPieces(
+          `ledger-${idx}`,
+          thFirst,
+          entryTotal,
+          subItems,
+          Number(entry?.duration_minutes ?? 0) || undefined,
+        );
       });
     } else if (sessionsArr.length > 0) {
-      // 2. Fallback: expand per session × per unique therapist on that session
-      //    Session price = services + add-ons + extra minutes (reconciled to bookingTotal; divided equally across co-therapists)
+      // 2. Fallback: expand per session × per unique therapist × per service / add-on / extra minutes
       const singleSess = sessionsArr.length === 1;
       const bkAddons: any[] = Array.isArray(raw.addons) ? raw.addons : [];
       const bkExtraMins = Number(raw.extra_minutes ?? b.extra_minutes ?? 0) || 0;
       const sessFallbackShare = bookingTotal / sessionsArr.length;
-
-      // Build booking-wide addon catalog price map from all services' service_data.addons
-      const addonCatMap = new Map<string, number>();
-      for (const s of sessionsArr) {
-        const sList: any[] = Array.isArray(s?.services) ? s.services : [];
-        for (const sv of sList) {
-          const caList: any[] = Array.isArray(sv?.service_data?.addons) ? sv.service_data.addons : [];
-          for (const ca of caList) {
-            const cp = num(ca?.price ?? ca?.base_price);
-            if (cp <= 0) continue;
-            const aid = String(ca?.id ?? ca?.addon_id ?? '').trim().toLowerCase();
-            const aname = String(ca?.name ?? ca?.addon_name ?? '').trim().toLowerCase();
-            if (aid && !addonCatMap.has(aid)) addonCatMap.set(aid, cp);
-            if (aname && !addonCatMap.has(aname)) addonCatMap.set(aname, cp);
-          }
-        }
-      }
 
       const rawPools = sessionsArr.map((sess: any) => {
         const sSvcs: any[] = Array.isArray(sess?.services) ? sess.services : [];
@@ -576,22 +689,7 @@ function expandCompletedBookings(bookings: Booking[]): SalesLineRow[] {
           (acc, sv) => acc + num(sv?.discounted_price ?? sv?.total_price ?? sv?.price ?? sv?.base_price ?? sv?.service_data?.price ?? sv?.service_data?.base_price),
           0,
         );
-        const catSum = sSvcs.reduce((acc, sv) => {
-          const sd = sv?.service_data ?? {};
-          const pkgCarrier = num(sv?.package_price) || bookingTotal;
-          const sdBase = num(sd?.base_price ?? sd?.price ?? sv?.original_base_price);
-          if (sdBase > 0 && (pkgCarrier <= 0 || Math.abs(sdBase - pkgCarrier) > 0.005)) {
-            return acc + sdBase;
-          }
-          const arrPrices: any[] = Array.isArray(sd?.arrangement_prices) ? sd.arrangement_prices : [];
-          const nonCouple = arrPrices
-            .filter((ap) => num(ap?.price) > 0 && String(ap?.arrangement_type ?? '').toLowerCase() !== 'couple_room')
-            .map((ap) => num(ap?.price));
-          const allPos = arrPrices.filter((ap) => num(ap?.price) > 0).map((ap) => num(ap?.price));
-          if (nonCouple.length > 0) return acc + Math.min(...nonCouple);
-          if (allPos.length > 0) return acc + Math.min(...allPos);
-          return acc + (sdBase || num(sv?.base_price ?? sv?.price));
-        }, 0) +
+        const catSum = sSvcs.reduce((acc, sv) => acc + resolveSvcCatalogPrice(sv), 0) +
           (Array.isArray(sess?.addons) ? sess.addons : []).reduce((acc: number, a: any) => {
             let ap = num(a?.original_price ?? a?.price ?? a?.base_price);
             if (ap <= 0) {
@@ -646,65 +744,122 @@ function expandCompletedBookings(bookings: Booking[]): SalesLineRow[] {
         if (thList.length === 0) thList.push('—');
 
         const sSvcs: any[] = Array.isArray(sess?.services) ? sess.services : [];
-        const svcNames = sSvcs
-          .map((sv: any) => String(sv?.service_data?.name || sv?.service_name || sv?.name || '').trim())
-          .filter(Boolean);
         const sAddons: any[] = Array.isArray(sess?.addons) && sess.addons.length > 0
           ? sess.addons
           : (singleSess ? bkAddons : []);
-        const addonNames = sAddons
-          .map((a: any) => String(a?.name || a?.addon_name || '').trim())
-          .filter(Boolean);
         const sExtraMins = Number(sess?.extra_minutes ?? (singleSess ? bkExtraMins : 0)) || 0;
         const sExtraPrice = num(sess?.discounted_extra_price ?? sess?.price_for_extra_minutes ?? sess?.extra_price ?? (singleSess ? origExtra : 0));
 
-        let lines: string[];
-        if (isPackage && packageName) {
-          const joined = svcNames.join(' + ');
-          lines = [
-            joined && joined.toLowerCase() !== packageName.toLowerCase()
-              ? `${packageName} — ${joined}`
-              : packageName,
-          ];
+        const subItems: SubItem[] = [];
+        if (sSvcs.length > 0) {
+          for (const sv of sSvcs) {
+            const svName = String(sv?.service_data?.name || sv?.service_name || sv?.name || '').trim() || String(b.service_name || 'Spa Service').trim();
+            const catPrice = resolveSvcCatalogPrice(sv);
+            const explicitPrice = num(sv?.discounted_price ?? sv?.total_price ?? sv?.price ?? sv?.base_price);
+            const weight = isPackage
+              ? (catPrice > 0 ? catPrice : explicitPrice)
+              : (explicitPrice > 0 ? explicitPrice : catPrice);
+            const label =
+              itemCategory === 'course' && courseName
+                ? `${courseName} — ${svName}`
+                : svName;
+            subItems.push({
+              label,
+              weight,
+              durationMinutes: Number(sv?.duration_minutes ?? sv?.duration ?? sv?.service_data?.duration_minutes ?? 0) || undefined,
+            });
+          }
         } else {
-          const baseNames = svcNames.length > 0 ? svcNames : [String(sess?.service_name || b.service_name || 'Spa Service').trim()];
-          lines =
-            itemCategory === 'course' && courseName
-              ? baseNames.map((n, i) => (i === 0 ? `${courseName} — ${n}` : n))
-              : [...baseNames];
+          subItems.push({
+            label: String(sess?.service_name || b.service_name || 'Spa Service').trim(),
+            weight: 1,
+            durationMinutes: Number(sess?.total_session_duration ?? sess?.duration_minutes ?? 0) || undefined,
+          });
         }
-        if (addonNames.length > 0) lines.push(`+ Add-ons: ${addonNames.join(', ')}`);
-        if (sExtraMins > 0) lines.push(`+ Extra Time (+${sExtraMins}m)`);
-        else if (sExtraPrice > 0) lines.push('+ Extra Time');
+
+        for (const a of sAddons) {
+          const adName = String(a?.name || a?.addon_name || '').trim();
+          if (!adName) continue;
+          const adId = String(a?.addon_id ?? a?.id ?? '').trim().toLowerCase();
+          const explicitPrice = num(a?.discounted_price ?? a?.price ?? a?.base_price);
+          const catPrice = addonCatMap.get(adId) ?? addonCatMap.get(adName.toLowerCase()) ?? 0;
+          const weight = isPackage
+            ? (catPrice > 0 ? catPrice : explicitPrice)
+            : (explicitPrice > 0 ? explicitPrice : catPrice);
+          subItems.push({
+            label: `${adName} (Add-on)`,
+            weight,
+            durationMinutes: Number(a?.duration_minutes ?? 0) || undefined,
+          });
+        }
+
+        if (sExtraMins > 0 || sExtraPrice > 0) {
+          subItems.push({
+            label: sExtraMins > 0 ? `Extra Minutes (+${sExtraMins}m)` : 'Extra Minutes',
+            weight: sExtraPrice > 0 ? sExtraPrice : sExtraMins,
+            durationMinutes: sExtraMins > 0 ? sExtraMins : undefined,
+          });
+        }
 
         const sessPool = rawPools[sIdx] * scaleFactor;
         const perTh = round3(sessPool / thList.length);
         const sDur = Number(sess?.total_session_duration ?? sess?.duration_minutes ?? 0) || undefined;
 
         thList.forEach((thName, tIdx) => {
-          pieces.push({
-            keySuffix: `s${sIdx}-t${tIdx}`,
-            therapistName: thName,
-            descriptionLines: lines,
-            total: perTh,
-            durationMinutes: sDur,
-          });
+          emitSubItemPieces(`s${sIdx}-t${tIdx}`, thName, perTh, subItems, sDur);
         });
       });
     } else {
-      // 3. No sessions array: split equally across all unique booking-level therapists
+      // 3. No sessions array: split per therapist × per service / add-on / extra minutes
       const therapistList = extractTherapistList(b, raw);
       const thList = therapistList.length > 0 ? therapistList : ['—'];
-      const descriptionLines = buildBookingDescriptionLines(b, raw, itemCategory);
-      const perTh = round3(bookingTotal / thList.length);
-      thList.forEach((thName, tIdx) => {
-        pieces.push({
-          keySuffix: `t${tIdx}`,
-          therapistName: thName,
-          descriptionLines,
-          total: perTh,
+      const bkAddons: any[] = Array.isArray(raw.addons) ? raw.addons : [];
+      const bkExtraMins = Number(raw.extra_minutes ?? b.extra_minutes ?? 0) || 0;
+
+      const subItems: SubItem[] = [];
+      if (rawSvcs.length > 0) {
+        for (const sv of rawSvcs) {
+          const svName = String(sv?.service_data?.name || sv?.service_name || sv?.name || '').trim() || String(b.service_name || 'Spa Service').trim();
+          const catPrice = resolveSvcCatalogPrice(sv);
+          const explicitPrice = num(sv?.discounted_price ?? sv?.total_price ?? sv?.price ?? sv?.base_price);
+          const weight = isPackage ? (catPrice > 0 ? catPrice : explicitPrice) : (explicitPrice > 0 ? explicitPrice : catPrice);
+          subItems.push({
+            label: itemCategory === 'course' && courseName ? `${courseName} — ${svName}` : svName,
+            weight,
+            durationMinutes: Number(sv?.duration_minutes ?? sv?.duration ?? 0) || undefined,
+          });
+        }
+      } else {
+        subItems.push({
+          label: String(b.service_name || 'Spa Service').trim(),
+          weight: Math.max(0, origArr || bookingTotal),
           durationMinutes: Number(raw.total_duration ?? raw.duration_minutes ?? b.duration_minutes ?? 0) || undefined,
         });
+      }
+      for (const a of bkAddons) {
+        const adName = String(a?.name || a?.addon_name || '').trim();
+        if (!adName) continue;
+        const adId = String(a?.addon_id ?? a?.id ?? '').trim().toLowerCase();
+        const explicitPrice = num(a?.discounted_price ?? a?.price ?? a?.base_price);
+        const catPrice = addonCatMap.get(adId) ?? addonCatMap.get(adName.toLowerCase()) ?? 0;
+        subItems.push({
+          label: `${adName} (Add-on)`,
+          weight: isPackage ? (catPrice > 0 ? catPrice : explicitPrice) : (explicitPrice > 0 ? explicitPrice : catPrice),
+          durationMinutes: Number(a?.duration_minutes ?? 0) || undefined,
+        });
+      }
+      if (bkExtraMins > 0 || origExtra > 0) {
+        subItems.push({
+          label: bkExtraMins > 0 ? `Extra Minutes (+${bkExtraMins}m)` : 'Extra Minutes',
+          weight: origExtra > 0 ? origExtra : bkExtraMins,
+          durationMinutes: bkExtraMins > 0 ? bkExtraMins : undefined,
+        });
+      }
+
+      const perTh = round3(bookingTotal / thList.length);
+      const bkDur = Number(raw.total_duration ?? raw.duration_minutes ?? b.duration_minutes ?? 0) || undefined;
+      thList.forEach((thName, tIdx) => {
+        emitSubItemPieces(`t${tIdx}`, thName, perTh, subItems, bkDur);
       });
     }
 
