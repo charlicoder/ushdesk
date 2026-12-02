@@ -638,7 +638,7 @@ export default function TherapistServiceReportPage() {
   });
   const [metricMode, setMetricMode] = useState<ChartMetricMode>('revenue');
   const [sortBy, setSortBy] = useState<SortByKey>('totalRevenue');
-  const { isAdmin } = usePermissions();
+  const { canViewTherapistCommission, canUpdateTherapistCommission } = usePermissions();
   const [activeTab, setActiveTab] = useState<MainPageTab>('performance');
   const [therapistProfiles, setTherapistProfiles] = useState<Record<string, { employeeId: string; rate: number }>>({});
   const [draftRates, setDraftRates] = useState<Record<string, string>>({});
@@ -680,8 +680,8 @@ export default function TherapistServiceReportPage() {
         setBranchOptions(names);
       }
 
-      // Admin-only: fetch therapist employees to load individual commission rates
-      if (isAdmin) {
+      // Load therapist employees' individual commission rates when user has view/update permission
+      if (canViewTherapistCommission) {
         const empRes = await authedFetch('/api/v1/employees?is_therapist=true&page_size=200').catch(() => null);
         if (empRes && empRes.ok) {
           const eJson = await empRes.json().catch(() => ({}));
@@ -749,7 +749,7 @@ export default function TherapistServiceReportPage() {
     } finally {
       setLoading(false);
     }
-  }, [fromDate, toDate, isAdmin]);
+  }, [fromDate, toDate, canViewTherapistCommission]);
 
   useEffect(() => {
     void loadData();
@@ -917,7 +917,7 @@ export default function TherapistServiceReportPage() {
   );
 
   const handleSaveTherapistRate = async (t: TherapistMetrics) => {
-    if (!isAdmin) return;
+    if (!canUpdateTherapistCommission) return;
     const info = getTherapistCommissionInfo(t);
     if (!info.employeeId) return;
     const rawDraft = draftRates[t.therapistKey];
@@ -978,7 +978,7 @@ export default function TherapistServiceReportPage() {
       cancelled += t.cancelledCount;
       noShow += t.noShowCount;
       totalHours += t.treatmentHours;
-      if (isAdmin) {
+      if (canViewTherapistCommission) {
         const { rate } = getTherapistCommissionInfo(t);
         estCommission += round3((t.completedRevenue * rate) / 100);
       }
@@ -1015,7 +1015,7 @@ export default function TherapistServiceReportPage() {
       estCommission,
       top5SharePct,
     };
-  }, [therapistMetrics, isAdmin, getTherapistCommissionInfo]);
+  }, [therapistMetrics, canViewTherapistCommission, getTherapistCommissionInfo]);
 
   // Drilldown modal data (therapist + clicked status, grouped by date)
   const drilldownData = useMemo(() => {
@@ -1113,7 +1113,7 @@ export default function TherapistServiceReportPage() {
       'Revenue / Hour (KWD)',
       'Avg Ticket (KWD)',
       'Completion Rate (%)',
-      ...(isAdmin ? ['Commission Rate (%)', 'Est. Commission (KWD)'] : []),
+      ...(canViewTherapistCommission ? ['Commission Rate (%)', 'Est. Commission (KWD)'] : []),
     ];
     const esc = (v: unknown) => {
       const s = String(v ?? '');
@@ -1142,7 +1142,7 @@ export default function TherapistServiceReportPage() {
           kwd(t.revenuePerHour),
           kwd(t.avgTicket),
           t.completionRatePct.toFixed(1),
-          ...(isAdmin ? [rate.toFixed(2), kwd(comm)] : []),
+          ...(canViewTherapistCommission ? [rate.toFixed(2), kwd(comm)] : []),
         ].map(esc).join(',');
       }),
     ];
@@ -1214,7 +1214,7 @@ export default function TherapistServiceReportPage() {
           ))}
         </div>
 
-        {activeTab === 'hr' && isAdmin && (
+        {activeTab === 'hr' && canUpdateTherapistCommission && (
           <div className="flex flex-wrap items-center gap-2.5 rounded-xl border border-primary/30 bg-card px-3.5 py-1.5 text-xs shadow-xs">
             <label className="inline-flex items-center gap-2 cursor-pointer select-none">
               <input
@@ -1243,7 +1243,7 @@ export default function TherapistServiceReportPage() {
               </div>
             ) : (
               <span className="text-[11px] text-muted-foreground">
-                Using individual therapist rates (Admin Only)
+                Using individual therapist rates
               </span>
             )}
           </div>
@@ -1413,7 +1413,7 @@ export default function TherapistServiceReportPage() {
           {activeTab === 'performance' && (
             <>
               {/* ── KPI Strip ── */}
-              <div className={cn('grid grid-cols-2 gap-3.5', isAdmin ? 'lg:grid-cols-5' : 'lg:grid-cols-4')}>
+              <div className={cn('grid grid-cols-2 gap-3.5', canViewTherapistCommission ? 'lg:grid-cols-5' : 'lg:grid-cols-4')}>
             <div className="rounded-2xl border border-border/60 bg-card p-4 shadow-xs">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Total Service Value</span>
@@ -1458,7 +1458,7 @@ export default function TherapistServiceReportPage() {
               <p className="mt-1 text-[11px] text-muted-foreground">Avg {kwd(kpis.avgRevPerTherapist)} / therapist</p>
             </div>
 
-            {isAdmin && (
+            {canViewTherapistCommission && (
               <div className="rounded-2xl border border-border/60 bg-card p-4 shadow-xs">
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Est. Commission</span>
@@ -1687,15 +1687,15 @@ export default function TherapistServiceReportPage() {
                       <th className="px-3 py-3 text-right font-bold">Hours</th>
                       <th className="px-3 py-3 text-right font-bold">Rev/Hr</th>
                       <th className="px-3 py-3 text-right font-bold">Completion</th>
-                      {isAdmin && <th className="px-3 py-3 text-right font-bold text-primary">Comm. Rate</th>}
-                      {isAdmin && <th className="px-3 py-3 text-right font-bold text-primary">Est. Comm.</th>}
+                      {canViewTherapistCommission && <th className="px-3 py-3 text-right font-bold text-primary">Comm. Rate</th>}
+                      {canViewTherapistCommission && <th className="px-3 py-3 text-right font-bold text-primary">Est. Comm.</th>}
                       <th className="px-4 py-3 text-center font-bold">Workload</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border/40">
                     {therapistMetrics.length === 0 ? (
                       <tr>
-                        <td colSpan={isAdmin ? 15 : 13} className="px-4 py-12 text-center text-sm text-muted-foreground">
+                        <td colSpan={canViewTherapistCommission ? 15 : 13} className="px-4 py-12 text-center text-sm text-muted-foreground">
                           No therapist records found for the selected filters.
                         </td>
                       </tr>
@@ -1748,14 +1748,14 @@ export default function TherapistServiceReportPage() {
                             <td className="px-3 py-3 text-right font-mono">{t.treatmentHours.toFixed(1)}h</td>
                             <td className="px-3 py-3 text-right font-mono">{kwd(t.revenuePerHour)}</td>
                             <td className="px-3 py-3 text-right font-mono">{t.completionRatePct.toFixed(0)}%</td>
-                            {isAdmin && (
+                            {canViewTherapistCommission && (
                               <td className="px-3 py-3 text-right whitespace-nowrap">
                                 {commInfo.isOverridden ? (
                                   <span className="inline-flex items-center gap-1 font-mono font-bold text-amber-600 dark:text-amber-400">
                                     {commInfo.rate.toFixed(2)}%
                                     <span className="rounded bg-amber-500/15 px-1 py-0.5 text-[9px] font-bold">Global</span>
                                   </span>
-                                ) : commInfo.employeeId ? (
+                                ) : canUpdateTherapistCommission && commInfo.employeeId ? (
                                   <div className="inline-flex items-center justify-end gap-1">
                                     <input
                                       type="number"
@@ -1794,7 +1794,7 @@ export default function TherapistServiceReportPage() {
                                 )}
                               </td>
                             )}
-                            {isAdmin && (
+                            {canViewTherapistCommission && (
                               <td className="px-3 py-3 text-right font-mono font-semibold text-primary whitespace-nowrap">
                                 {kwd(comm)}
                               </td>

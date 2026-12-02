@@ -88,6 +88,10 @@ export const PERMISSIONS = {
   REPORTS_GIFT_VOUCHER:      'deskmenu.reports.gift_voucher',
   REPORTS_BOOKING_SALES:     'deskmenu.reports.booking_sales',
   REPORTS_THERAPIST_SERVICE: 'deskmenu.reports.therapist_service',
+
+  // ── Therapist Commission permissions ─────────────────────────────────────────
+  THERAPIST_COMMISSION_VIEW:   'deskmenu.therapist.commission.view',
+  THERAPIST_COMMISSION_UPDATE: 'deskmenu.therapist.commission.update',
 } as const;
 
 export type PermissionKey = (typeof PERMISSIONS)[keyof typeof PERMISSIONS];
@@ -515,6 +519,42 @@ export function canGenerateVoucherReport(
   if (isAdministratorRole(roleInfo, user)) return true;
   if (roleInfo?.is_superuser === true) return true;
   return VOUCHER_REPORT_PERMISSIONS.some((p) => permissions.includes(p));
+}
+
+export const THERAPIST_COMMISSION_VIEW_PERMISSIONS = [
+  'deskmenu.therapist.commission.view',
+  'deskmenu.therapist.commission.update',
+  'therapist.commission.view',
+  'therapist.commission.update',
+] as const;
+
+export const THERAPIST_COMMISSION_UPDATE_PERMISSIONS = [
+  'deskmenu.therapist.commission.update',
+  'therapist.commission.update',
+] as const;
+
+export function canViewTherapistCommission(
+  userType: string | undefined | null,
+  permissions: string[],
+  roleInfo?: RoleInfoLike | null,
+  user?: UserLike | null,
+): boolean {
+  if (isAdmin(userType)) return true;
+  if (isAdministratorRole(roleInfo, user)) return true;
+  if (roleInfo?.is_superuser === true) return true;
+  return THERAPIST_COMMISSION_VIEW_PERMISSIONS.some((p) => permissions.includes(p));
+}
+
+export function canUpdateTherapistCommission(
+  userType: string | undefined | null,
+  permissions: string[],
+  roleInfo?: RoleInfoLike | null,
+  user?: UserLike | null,
+): boolean {
+  if (isAdmin(userType)) return true;
+  if (isAdministratorRole(roleInfo, user)) return true;
+  if (roleInfo?.is_superuser === true) return true;
+  return THERAPIST_COMMISSION_UPDATE_PERMISSIONS.some((p) => permissions.includes(p));
 }
 
 export const CUSTOMER_EDIT_PERMISSIONS = [

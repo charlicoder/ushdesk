@@ -27,6 +27,8 @@ import {
   canAdvanceBookingStatus,
   canMarkNoShowBooking,
   canPrintReceipt,
+  canViewTherapistCommission,
+  canUpdateTherapistCommission,
   isAdmin as checkIsAdmin,
   isAdministratorRole,
   isSpaDirectorRole,
@@ -108,6 +110,12 @@ export function usePermissions() {
 
     /** True if user has permission to print booking receipts */
     canPrintReceipt: adminAccess || canPrintReceipt(userType, permissions, roleInfo, user),
+
+    /** True if user can view therapist commission rates and estimated commissions */
+    canViewTherapistCommission: adminAccess || canViewTherapistCommission(userType, permissions, roleInfo, user),
+
+    /** True if user can update therapist commission rates or apply global commission overrides */
+    canUpdateTherapistCommission: adminAccess || canUpdateTherapistCommission(userType, permissions, roleInfo, user),
 
     /** Check if the user has a specific permission string */
     can: (permission: string): boolean => {

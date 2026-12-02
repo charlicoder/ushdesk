@@ -232,7 +232,7 @@ type TabKey = 'overview' | 'sales' | 'marketing' | 'financials' | 'performance';
 
 export function EmployeeDetailModal({ employeeId, initialEmployee, onClose, onUpdated }: Props) {
   const token = useAppSelector((s) => s.auth.token);
-  const { canEditEmployee, isAdmin } = usePermissions();
+  const { canEditEmployee, canViewTherapistCommission, canUpdateTherapistCommission } = usePermissions();
 
   const [detail, setDetail]   = useState<EmployeeDetailData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -507,7 +507,7 @@ export function EmployeeDetailModal({ employeeId, initialEmployee, onClose, onUp
       payload.avatar = editAvatarData;
     }
 
-    if (isAdmin && current?.is_therapist) {
+    if (canUpdateTherapistCommission && current?.is_therapist) {
       const parsedRate = parseFloat(editCommissionRate);
       if (isNaN(parsedRate) || parsedRate < 0 || parsedRate > 100) {
         setSaveError('Commission rate must be between 0 and 100%.');
@@ -556,7 +556,7 @@ export function EmployeeDetailModal({ employeeId, initialEmployee, onClose, onUp
         email: editEmail.trim() || null,
         gender: editGender || null,
         commission_rate:
-          isAdmin && current?.is_therapist
+          canUpdateTherapistCommission && current?.is_therapist
             ? (resData?.commission_rate !== undefined && resData?.commission_rate !== null
                 ? Number(resData.commission_rate)
                 : Number(parseFloat(editCommissionRate).toFixed(2)))
@@ -1106,16 +1106,13 @@ export function EmployeeDetailModal({ employeeId, initialEmployee, onClose, onUp
                     </div>
                   </div>
 
-                  {/* Admin-Only Therapist Commission Rate */}
-                  {isAdmin && current?.is_therapist && (
+                  {/* Permission-gated Therapist Commission Rate */}
+                  {canUpdateTherapistCommission && current?.is_therapist && (
                     <div className="rounded-2xl border border-primary/30 bg-primary/5 p-4 space-y-2">
                       <div className="flex items-center justify-between">
                         <label className="text-[11px] font-bold text-primary uppercase block">
                           Therapist Commission Rate (%)
                         </label>
-                        <span className="rounded-full bg-primary/15 px-2 py-0.5 text-[10px] font-bold text-primary">
-                          Admin Only
-                        </span>
                       </div>
                       <div className="flex items-center gap-2">
                         <input
@@ -1165,7 +1162,7 @@ export function EmployeeDetailModal({ employeeId, initialEmployee, onClose, onUp
               ) : (
                 <>
                   {/* Quick Metrics Grid */}
-                  <div className={cn('grid grid-cols-2 gap-3', isAdmin && current?.is_therapist ? 'sm:grid-cols-5' : 'sm:grid-cols-4')}>
+                  <div className={cn('grid grid-cols-2 gap-3', canViewTherapistCommission && current?.is_therapist ? 'sm:grid-cols-5' : 'sm:grid-cols-4')}>
                     <div className="rounded-2xl border border-border/60 bg-muted/20 p-3.5 flex flex-col">
                       <span className="text-[10px] uppercase font-bold text-muted-foreground">Department</span>
                       <span className="mt-1 text-sm font-bold text-foreground truncate">
@@ -1173,7 +1170,7 @@ export function EmployeeDetailModal({ employeeId, initialEmployee, onClose, onUp
                       </span>
                     </div>
 
-                    {isAdmin && current?.is_therapist && (
+                    {canViewTherapistCommission && current?.is_therapist && (
                       <div className="rounded-2xl border border-primary/30 bg-primary/5 p-3.5 flex flex-col">
                         <span className="text-[10px] uppercase font-bold text-primary">Commission Rate</span>
                         <span className="mt-1 font-mono text-sm font-extrabold text-primary">
