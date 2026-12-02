@@ -651,6 +651,7 @@ export default function TherapistServiceReportPage() {
     therapistKey: string;
     therapistName: string;
     status: 'all' | ActiveStatusKey;
+    completedOnly?: boolean;
   } | null>(null);
 
   useEffect(() => {
@@ -1693,34 +1694,25 @@ export default function TherapistServiceReportPage() {
                       <th className="px-3 py-3 text-left font-bold">#</th>
                       <th className="px-4 py-3 text-left font-bold">Therapist</th>
                       <th className="px-3 py-3 text-right font-bold text-emerald-600">Completed</th>
-                      <th className="px-3 py-3 text-right font-bold">Total (KWD)</th>
                       <th className="px-3 py-3 text-right font-bold">Sessions</th>
                       <th className="px-3 py-3 text-right font-bold">Hours</th>
                       <th className="px-3 py-3 text-right font-bold">Rev/Hr</th>
                       <th className="px-3 py-3 text-right font-bold">Completion</th>
                       {canViewTherapistCommission && <th className="px-3 py-3 text-right font-bold text-primary">Comm. Rate</th>}
                       {canViewTherapistCommission && <th className="px-3 py-3 text-right font-bold text-primary">Est. Comm.</th>}
-                      <th className="px-4 py-3 text-center font-bold">Workload</th>
                       <th className="px-4 py-3 text-center font-bold">Bookings</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border/40">
                     {therapistMetrics.length === 0 ? (
                       <tr>
-                        <td colSpan={canViewTherapistCommission ? 13 : 11} className="px-4 py-12 text-center text-sm text-muted-foreground">
+                        <td colSpan={canViewTherapistCommission ? 11 : 9} className="px-4 py-12 text-center text-sm text-muted-foreground">
                           No therapist records found for the selected filters.
                         </td>
                       </tr>
                     ) : (
                       therapistMetrics.map((t, idx) => {
                         const isSelected = visibleSelectedSet.has(t.therapistKey);
-                        const ratio = kpis.avgHoursPerTherapist > 0 ? t.treatmentHours / kpis.avgHoursPerTherapist : 1;
-                        const loadTag =
-                          ratio >= 1.25
-                            ? { label: 'High Load', cls: 'bg-amber-500/15 text-amber-700 dark:text-amber-300' }
-                            : ratio <= 0.65
-                            ? { label: 'Underutilized', cls: 'bg-sky-500/15 text-sky-700 dark:text-sky-300' }
-                            : { label: 'Balanced', cls: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' };
                         const commInfo = getTherapistCommissionInfo(t);
                         const draftVal = draftRates[t.therapistKey];
                         const displayRateVal = draftVal !== undefined ? draftVal : String(commInfo.individualRate);
@@ -1752,7 +1744,6 @@ export default function TherapistServiceReportPage() {
                               <p className="text-[11px] text-muted-foreground">{t.branches.join(' · ') || '—'}</p>
                             </td>
                             <td className="px-3 py-3 text-right font-mono font-semibold text-emerald-600 dark:text-emerald-400">{kwd(t.completedRevenue)}</td>
-                            <td className="px-3 py-3 text-right font-mono font-extrabold text-foreground">{kwd(t.totalRevenue)}</td>
                             <td className="px-3 py-3 text-right font-mono">{t.totalSessions}</td>
                             <td className="px-3 py-3 text-right font-mono">{t.treatmentHours.toFixed(1)}h</td>
                             <td className="px-3 py-3 text-right font-mono">{kwd(t.revenuePerHour)}</td>
@@ -1808,11 +1799,6 @@ export default function TherapistServiceReportPage() {
                                 {kwd(comm)}
                               </td>
                             )}
-                            <td className="px-4 py-3 text-center">
-                              <span className={cn('inline-block rounded-full px-2.5 py-0.5 text-[10px] font-bold', loadTag.cls)}>
-                                {loadTag.label}
-                              </span>
-                            </td>
                             <td className="px-4 py-3 text-center whitespace-nowrap">
                               <button
                                 type="button"
@@ -1820,7 +1806,8 @@ export default function TherapistServiceReportPage() {
                                   setDrilldown({
                                     therapistKey: t.therapistKey,
                                     therapistName: t.therapistName,
-                                    status: 'all',
+                                    status: 'completed',
+                                    completedOnly: true,
                                   })
                                 }
                                 className="inline-flex items-center gap-1 rounded-lg border border-border/60 bg-background px-2.5 py-1 text-[11px] font-bold text-primary hover:bg-primary hover:text-primary-foreground transition cursor-pointer"
@@ -1891,55 +1878,57 @@ export default function TherapistServiceReportPage() {
               </button>
             </div>
 
-            {/* Status Switcher Strip */}
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/50 bg-muted/25 px-6 py-2.5">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setDrilldown({ ...drilldown, status: 'all' })}
-                  className={cn(
-                    'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-bold transition cursor-pointer',
-                    drilldown.status === 'all'
-                      ? 'bg-primary/15 text-primary border-primary/40 ring-1 ring-inset ring-primary/30'
-                      : 'border-border/60 bg-card text-muted-foreground hover:text-foreground',
-                  )}
-                >
-                  <span>All</span>
-                  <span className="font-mono opacity-80">
-                    ({drilldownData.allSummary.count} · {kwd(drilldownData.allSummary.total)})
-                  </span>
-                </button>
-                {ACTIVE_STATUS_KEYS.map((st) => {
-                  const active = drilldown.status === st;
-                  const stat = drilldownData.statusSummary[st];
-                  return (
-                    <button
-                      key={st}
-                      type="button"
-                      onClick={() => setDrilldown({ ...drilldown, status: st })}
-                      className={cn(
-                        'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-bold transition cursor-pointer',
-                        active
-                          ? STATUS_META[st].badge + ' ring-1 ring-inset ring-current/30'
-                          : 'border-border/60 bg-card text-muted-foreground hover:text-foreground',
-                      )}
-                    >
-                      <span
-                        className="h-2 w-2 rounded-full shrink-0"
-                        style={{ backgroundColor: STATUS_META[st].color }}
-                      />
-                      <span>{STATUS_META[st].label}</span>
-                      <span className="font-mono opacity-80">
-                        ({stat.count} · {kwd(stat.total)})
-                      </span>
-                    </button>
-                  );
-                })}
+            {/* Status Switcher Strip (hidden when opened from HR View button for Completed-only) */}
+            {!drilldown.completedOnly && (
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/50 bg-muted/25 px-6 py-2.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setDrilldown({ ...drilldown, status: 'all' })}
+                    className={cn(
+                      'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-bold transition cursor-pointer',
+                      drilldown.status === 'all'
+                        ? 'bg-primary/15 text-primary border-primary/40 ring-1 ring-inset ring-primary/30'
+                        : 'border-border/60 bg-card text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    <span>All</span>
+                    <span className="font-mono opacity-80">
+                      ({drilldownData.allSummary.count} · {kwd(drilldownData.allSummary.total)})
+                    </span>
+                  </button>
+                  {ACTIVE_STATUS_KEYS.map((st) => {
+                    const active = drilldown.status === st;
+                    const stat = drilldownData.statusSummary[st];
+                    return (
+                      <button
+                        key={st}
+                        type="button"
+                        onClick={() => setDrilldown({ ...drilldown, status: st })}
+                        className={cn(
+                          'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-bold transition cursor-pointer',
+                          active
+                            ? STATUS_META[st].badge + ' ring-1 ring-inset ring-current/30'
+                            : 'border-border/60 bg-card text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        <span
+                          className="h-2 w-2 rounded-full shrink-0"
+                          style={{ backgroundColor: STATUS_META[st].color }}
+                        />
+                        <span>{STATUS_META[st].label}</span>
+                        <span className="font-mono opacity-80">
+                          ({stat.count} · {kwd(stat.total)})
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="text-xs font-mono font-extrabold text-primary">
+                  Total: {kwd(drilldownData.grandTotal)} {drilldownData.currency}
+                </div>
               </div>
-              <div className="text-xs font-mono font-extrabold text-primary">
-                Total: {kwd(drilldownData.grandTotal)} {drilldownData.currency}
-              </div>
-            </div>
+            )}
 
             {/* Price Breakdown Summary Bar */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 border-b border-border/50 bg-background/60 px-6 py-3 text-xs">
