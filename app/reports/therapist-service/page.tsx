@@ -28,6 +28,7 @@ import {
   Percent,
   CheckCircle2,
   Check,
+  Eye,
   X,
 } from 'lucide-react';
 import { DashboardShell } from '@/components/dashboard/shell';
@@ -649,7 +650,7 @@ export default function TherapistServiceReportPage() {
   const [drilldown, setDrilldown] = useState<{
     therapistKey: string;
     therapistName: string;
-    status: ActiveStatusKey;
+    status: 'all' | ActiveStatusKey;
   } | null>(null);
 
   useEffect(() => {
@@ -1028,15 +1029,27 @@ export default function TherapistServiceReportPage() {
       checked_in: { count: 0, total: 0 },
       confirmed: { count: 0, total: 0 },
     };
+    const allSummary = { count: 0, total: 0 };
     for (const a of allForTherapist) {
       if (ACTIVE_STATUS_KEYS.includes(a.status as ActiveStatusKey)) {
         const st = a.status as ActiveStatusKey;
         statusSummary[st].count += 1;
         statusSummary[st].total = round3(statusSummary[st].total + a.price);
+        if (enabledStatuses[st]) {
+          allSummary.count += 1;
+          allSummary.total = round3(allSummary.total + a.price);
+        }
       }
     }
 
-    const matched = allForTherapist.filter((a) => a.status === drilldown.status);
+    const matched =
+      drilldown.status === 'all'
+        ? allForTherapist.filter(
+            (a) =>
+              ACTIVE_STATUS_KEYS.includes(a.status as ActiveStatusKey) &&
+              enabledStatuses[a.status as ActiveStatusKey],
+          )
+        : allForTherapist.filter((a) => a.status === drilldown.status);
     const byDate = new Map<string, SessionAllocation[]>();
     for (const item of matched) {
       const key = item.dateIso || 'Unknown';
@@ -1062,6 +1075,7 @@ export default function TherapistServiceReportPage() {
     const currency = matched[0]?.currency || allForTherapist[0]?.currency || 'KWD';
 
     return {
+      allSummary,
       statusSummary,
       dateGroups,
       totalCount: matched.length,
@@ -1071,7 +1085,7 @@ export default function TherapistServiceReportPage() {
       grandTotal,
       currency,
     };
-  }, [drilldown, scopedAllocations]);
+  }, [drilldown, scopedAllocations, enabledStatuses]);
 
   // HR row selection helpers
   const visibleSelectedSet = useMemo(() => {
@@ -1679,9 +1693,6 @@ export default function TherapistServiceReportPage() {
                       <th className="px-3 py-3 text-left font-bold">#</th>
                       <th className="px-4 py-3 text-left font-bold">Therapist</th>
                       <th className="px-3 py-3 text-right font-bold text-emerald-600">Completed</th>
-                      <th className="px-3 py-3 text-right font-bold text-violet-600">In Prog.</th>
-                      <th className="px-3 py-3 text-right font-bold text-amber-600">Checked In</th>
-                      <th className="px-3 py-3 text-right font-bold text-sky-600">Confirmed</th>
                       <th className="px-3 py-3 text-right font-bold">Total (KWD)</th>
                       <th className="px-3 py-3 text-right font-bold">Sessions</th>
                       <th className="px-3 py-3 text-right font-bold">Hours</th>
@@ -1690,12 +1701,13 @@ export default function TherapistServiceReportPage() {
                       {canViewTherapistCommission && <th className="px-3 py-3 text-right font-bold text-primary">Comm. Rate</th>}
                       {canViewTherapistCommission && <th className="px-3 py-3 text-right font-bold text-primary">Est. Comm.</th>}
                       <th className="px-4 py-3 text-center font-bold">Workload</th>
+                      <th className="px-4 py-3 text-center font-bold">Bookings</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border/40">
                     {therapistMetrics.length === 0 ? (
                       <tr>
-                        <td colSpan={canViewTherapistCommission ? 15 : 13} className="px-4 py-12 text-center text-sm text-muted-foreground">
+                        <td colSpan={canViewTherapistCommission ? 13 : 11} className="px-4 py-12 text-center text-sm text-muted-foreground">
                           No therapist records found for the selected filters.
                         </td>
                       </tr>
@@ -1740,9 +1752,6 @@ export default function TherapistServiceReportPage() {
                               <p className="text-[11px] text-muted-foreground">{t.branches.join(' · ') || '—'}</p>
                             </td>
                             <td className="px-3 py-3 text-right font-mono font-semibold text-emerald-600 dark:text-emerald-400">{kwd(t.completedRevenue)}</td>
-                            <td className="px-3 py-3 text-right font-mono text-violet-600 dark:text-violet-400">{kwd(t.inProgressRevenue)}</td>
-                            <td className="px-3 py-3 text-right font-mono text-amber-600 dark:text-amber-400">{kwd(t.checkedInRevenue)}</td>
-                            <td className="px-3 py-3 text-right font-mono text-sky-600 dark:text-sky-400">{kwd(t.confirmedRevenue)}</td>
                             <td className="px-3 py-3 text-right font-mono font-extrabold text-foreground">{kwd(t.totalRevenue)}</td>
                             <td className="px-3 py-3 text-right font-mono">{t.totalSessions}</td>
                             <td className="px-3 py-3 text-right font-mono">{t.treatmentHours.toFixed(1)}h</td>
@@ -1804,6 +1813,22 @@ export default function TherapistServiceReportPage() {
                                 {loadTag.label}
                               </span>
                             </td>
+                            <td className="px-4 py-3 text-center whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setDrilldown({
+                                    therapistKey: t.therapistKey,
+                                    therapistName: t.therapistName,
+                                    status: 'all',
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 rounded-lg border border-border/60 bg-background px-2.5 py-1 text-[11px] font-bold text-primary hover:bg-primary hover:text-primary-foreground transition cursor-pointer"
+                              >
+                                <Eye className="h-3.5 w-3.5" />
+                                View
+                              </button>
+                            </td>
                           </tr>
                         );
                       })
@@ -1835,14 +1860,18 @@ export default function TherapistServiceReportPage() {
                   <span
                     className={cn(
                       'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-bold',
-                      STATUS_META[drilldown.status].badge,
+                      drilldown.status === 'all'
+                        ? 'bg-primary/10 text-primary border-primary/30'
+                        : STATUS_META[drilldown.status].badge,
                     )}
                   >
-                    <span
-                      className="h-2 w-2 rounded-full"
-                      style={{ backgroundColor: STATUS_META[drilldown.status].color }}
-                    />
-                    {STATUS_META[drilldown.status].label}
+                    {drilldown.status !== 'all' && (
+                      <span
+                        className="h-2 w-2 rounded-full"
+                        style={{ backgroundColor: STATUS_META[drilldown.status].color }}
+                      />
+                    )}
+                    {drilldown.status === 'all' ? 'All Bookings' : STATUS_META[drilldown.status].label}
                   </span>
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground">
@@ -1865,6 +1894,21 @@ export default function TherapistServiceReportPage() {
             {/* Status Switcher Strip */}
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/50 bg-muted/25 px-6 py-2.5">
               <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setDrilldown({ ...drilldown, status: 'all' })}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-bold transition cursor-pointer',
+                    drilldown.status === 'all'
+                      ? 'bg-primary/15 text-primary border-primary/40 ring-1 ring-inset ring-primary/30'
+                      : 'border-border/60 bg-card text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  <span>All</span>
+                  <span className="font-mono opacity-80">
+                    ({drilldownData.allSummary.count} · {kwd(drilldownData.allSummary.total)})
+                  </span>
+                </button>
                 {ACTIVE_STATUS_KEYS.map((st) => {
                   const active = drilldown.status === st;
                   const stat = drilldownData.statusSummary[st];
@@ -1929,7 +1973,7 @@ export default function TherapistServiceReportPage() {
             <div className="flex-1 overflow-y-auto px-6 py-4 space-y-4">
               {drilldownData.dateGroups.length === 0 ? (
                 <div className="py-14 text-center text-sm text-muted-foreground">
-                  No {STATUS_META[drilldown.status].label.toLowerCase()} services found for {drilldown.therapistName} in this period.
+                  No {drilldown.status === 'all' ? '' : `${STATUS_META[drilldown.status].label.toLowerCase()} `}services found for {drilldown.therapistName} in this period.
                 </div>
               ) : (
                 drilldownData.dateGroups.map((group) => (
@@ -1970,7 +2014,19 @@ export default function TherapistServiceReportPage() {
                           {group.items.map((item, i) => (
                             <tr key={`${item.bookingId}-${i}`} className="hover:bg-muted/20 transition">
                               <td className="px-4 py-2.5 align-top whitespace-nowrap">
-                                <p className="font-mono font-bold text-foreground">{item.bookingNumber}</p>
+                                <div className="flex items-center gap-1.5">
+                                  <p className="font-mono font-bold text-foreground">{item.bookingNumber}</p>
+                                  {drilldown.status === 'all' && ACTIVE_STATUS_KEYS.includes(item.status as ActiveStatusKey) && (
+                                    <span
+                                      className={cn(
+                                        'rounded-full border px-1.5 py-0.5 text-[9px] font-bold',
+                                        STATUS_META[item.status as ActiveStatusKey].badge,
+                                      )}
+                                    >
+                                      {STATUS_META[item.status as ActiveStatusKey].label}
+                                    </span>
+                                  )}
+                                </div>
                                 <p className="text-[11px] text-muted-foreground">
                                   {item.timeDisplay} · {item.branchName}
                                 </p>
