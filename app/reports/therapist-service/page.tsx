@@ -27,6 +27,7 @@ import {
   Users,
   Percent,
   CheckCircle2,
+  Check,
   X,
 } from 'lucide-react';
 import { DashboardShell } from '@/components/dashboard/shell';
@@ -36,6 +37,7 @@ import { authedFetch } from '@/lib/authedFetch';
 import { normalise, extractTherapistName, type Booking } from '@/components/bookings/BookingDetailPopup';
 import { normalizeBranchName } from '@/lib/branches';
 import { formatReportDate } from '@/lib/reportDate';
+import { usePermissions } from '@/hooks/use-permissions';
 
 // ── Types & Constants ──────────────────────────────────────────────────────────
 
@@ -636,8 +638,13 @@ export default function TherapistServiceReportPage() {
   });
   const [metricMode, setMetricMode] = useState<ChartMetricMode>('revenue');
   const [sortBy, setSortBy] = useState<SortByKey>('totalRevenue');
+  const { isAdmin } = usePermissions();
   const [activeTab, setActiveTab] = useState<MainPageTab>('performance');
-  const [commissionRatePct, setCommissionRatePct] = useState<number>(10);
+  const [therapistProfiles, setTherapistProfiles] = useState<Record<string, { employeeId: string; rate: number }>>({});
+  const [draftRates, setDraftRates] = useState<Record<string, string>>({});
+  const [savingRateKey, setSavingRateKey] = useState<string | null>(null);
+  const [globalOverrideEnabled, setGlobalOverrideEnabled] = useState<boolean>(false);
+  const [globalOverrideRate, setGlobalOverrideRate] = useState<number>(10);
   const [selectedTherapists, setSelectedTherapists] = useState<string[]>([]);
   const [drilldown, setDrilldown] = useState<{
     therapistKey: string;
@@ -673,6 +680,47 @@ export default function TherapistServiceReportPage() {
         setBranchOptions(names);
       }
 
+      // Admin-only: fetch therapist employees to load individual commission rates
+      if (isAdmin) {
+        const empRes = await authedFetch('/api/v1/employees?is_therapist=true&page_size=200').catch(() => null);
+        if (empRes && empRes.ok) {
+          const eJson = await empRes.json().catch(() => ({}));
+          const eList: any[] = Array.isArray(eJson) ? eJson : (eJson?.data ?? eJson?.results ?? []);
+          const profileMap: Record<string, { employeeId: string; rate: number }> = {};
+          const firstNameCounts = new Map<string, number>();
+          const firstNameEntries: Array<{ firstKey: string; entry: { employeeId: string; rate: number } }> = [];
+
+          for (const emp of eList) {
+            const employeeId = String(emp?.id ?? '').trim();
+            if (!employeeId) continue;
+            const rate =
+              emp?.commission_rate !== undefined && emp?.commission_rate !== null
+                ? Number(emp.commission_rate)
+                : 10;
+            const entry = { employeeId, rate: isNaN(rate) ? 10 : rate };
+            const fullName = toCleanTherapistName(
+              [emp?.first_name, emp?.last_name].filter(Boolean).join(' ') || emp?.name,
+            );
+            const thId = String(emp?.therapist_id ?? '').trim().toLowerCase();
+            if (thId) profileMap[thId] = entry;
+            profileMap[employeeId.toLowerCase()] = entry;
+            if (fullName) {
+              profileMap[fullName.toLowerCase()] = entry;
+              const fk = toFirstName(fullName).toLowerCase();
+              firstNameCounts.set(fk, (firstNameCounts.get(fk) ?? 0) + 1);
+              firstNameEntries.push({ firstKey: fk, entry });
+            }
+          }
+          // Add unique first-name fallbacks for therapists whose booking name is first-name only
+          for (const { firstKey, entry } of firstNameEntries) {
+            if (firstNameCounts.get(firstKey) === 1 && !profileMap[firstKey]) {
+              profileMap[firstKey] = entry;
+            }
+          }
+          setTherapistProfiles(profileMap);
+        }
+      }
+
       const all: Record<string, unknown>[] = [];
       for (let page = 1; page <= 40; page++) {
         const params = new URLSearchParams({
@@ -701,7 +749,7 @@ export default function TherapistServiceReportPage() {
     } finally {
       setLoading(false);
     }
-  }, [fromDate, toDate]);
+  }, [fromDate, toDate, isAdmin]);
 
   useEffect(() => {
     void loadData();
@@ -850,6 +898,63 @@ export default function TherapistServiceReportPage() {
     return list;
   }, [scopedAllocations, enabledStatuses, sortBy]);
 
+  const getTherapistCommissionInfo = useCallback(
+    (t: TherapistMetrics): { rate: number; individualRate: number; employeeId: string | null; isOverridden: boolean } => {
+      const profile =
+        therapistProfiles[t.therapistKey] ??
+        therapistProfiles[toCleanTherapistName(t.therapistName).toLowerCase()] ??
+        therapistProfiles[toFirstName(t.therapistName).toLowerCase()];
+      const individualRate = profile?.rate ?? 10;
+      const rate = globalOverrideEnabled ? globalOverrideRate : individualRate;
+      return {
+        rate,
+        individualRate,
+        employeeId: profile?.employeeId ?? null,
+        isOverridden: globalOverrideEnabled,
+      };
+    },
+    [therapistProfiles, globalOverrideEnabled, globalOverrideRate],
+  );
+
+  const handleSaveTherapistRate = async (t: TherapistMetrics) => {
+    if (!isAdmin) return;
+    const info = getTherapistCommissionInfo(t);
+    if (!info.employeeId) return;
+    const rawDraft = draftRates[t.therapistKey];
+    const parsed = parseFloat(rawDraft ?? String(info.individualRate));
+    if (isNaN(parsed) || parsed < 0 || parsed > 100) return;
+    const cleanRate = Number(parsed.toFixed(2));
+
+    setSavingRateKey(t.therapistKey);
+    try {
+      const res = await authedFetch(`/api/v1/employees/${info.employeeId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ commission_rate: cleanRate }),
+      });
+      if (res.ok) {
+        setTherapistProfiles((prev) => {
+          const next = { ...prev };
+          const empId = info.employeeId as string;
+          Object.keys(next).forEach((k) => {
+            if (next[k].employeeId === empId) {
+              next[k] = { ...next[k], rate: cleanRate };
+            }
+          });
+          next[t.therapistKey] = { employeeId: empId, rate: cleanRate };
+          return next;
+        });
+        setDraftRates((prev) => {
+          const next = { ...prev };
+          delete next[t.therapistKey];
+          return next;
+        });
+      }
+    } finally {
+      setSavingRateKey(null);
+    }
+  };
+
   // Executive KPIs
   const kpis = useMemo(() => {
     let completedRev = 0;
@@ -861,6 +966,7 @@ export default function TherapistServiceReportPage() {
     let cancelled = 0;
     let noShow = 0;
     let totalHours = 0;
+    let estCommission = 0;
 
     for (const t of therapistMetrics) {
       completedRev += t.completedRevenue;
@@ -872,6 +978,10 @@ export default function TherapistServiceReportPage() {
       cancelled += t.cancelledCount;
       noShow += t.noShowCount;
       totalHours += t.treatmentHours;
+      if (isAdmin) {
+        const { rate } = getTherapistCommissionInfo(t);
+        estCommission += round3((t.completedRevenue * rate) / 100);
+      }
     }
 
     const totalRev = round3(completedRev + inProgressRev + checkedInRev + confirmedRev);
@@ -882,7 +992,7 @@ export default function TherapistServiceReportPage() {
     const realizationPct = totalRev > 0 ? (completedRev / totalRev) * 100 : 0;
     const reliabilityDenom = completedSessions + cancelled + noShow;
     const reliabilityPct = reliabilityDenom > 0 ? (completedSessions / reliabilityDenom) * 100 : 100;
-    const estCommission = round3((completedRev * commissionRatePct) / 100);
+    estCommission = round3(estCommission);
     const top5Rev = therapistMetrics.slice(0, 5).reduce((s, t) => s + t.totalRevenue, 0);
     const top5SharePct = totalRev > 0 ? (top5Rev / totalRev) * 100 : 0;
 
@@ -905,7 +1015,7 @@ export default function TherapistServiceReportPage() {
       estCommission,
       top5SharePct,
     };
-  }, [therapistMetrics, commissionRatePct]);
+  }, [therapistMetrics, isAdmin, getTherapistCommissionInfo]);
 
   // Drilldown modal data (therapist + clicked status, grouped by date)
   const drilldownData = useMemo(() => {
@@ -1003,7 +1113,7 @@ export default function TherapistServiceReportPage() {
       'Revenue / Hour (KWD)',
       'Avg Ticket (KWD)',
       'Completion Rate (%)',
-      `Est. Commission (${commissionRatePct}%) (KWD)`,
+      ...(isAdmin ? ['Commission Rate (%)', 'Est. Commission (KWD)'] : []),
     ];
     const esc = (v: unknown) => {
       const s = String(v ?? '');
@@ -1013,8 +1123,10 @@ export default function TherapistServiceReportPage() {
     const toFormatted = formatReportDate(toDate || today);
     const lines = [
       headers.map(esc).join(','),
-      ...rows.map((t) =>
-        [
+      ...rows.map((t) => {
+        const { rate } = getTherapistCommissionInfo(t);
+        const comm = round3((t.completedRevenue * rate) / 100);
+        return [
           fromFormatted,
           toFormatted,
           t.therapistName,
@@ -1030,9 +1142,9 @@ export default function TherapistServiceReportPage() {
           kwd(t.revenuePerHour),
           kwd(t.avgTicket),
           t.completionRatePct.toFixed(1),
-          kwd(round3((t.completedRevenue * commissionRatePct) / 100)),
-        ].map(esc).join(','),
-      ),
+          ...(isAdmin ? [rate.toFixed(2), kwd(comm)] : []),
+        ].map(esc).join(',');
+      }),
     ];
     const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
@@ -1102,18 +1214,38 @@ export default function TherapistServiceReportPage() {
           ))}
         </div>
 
-        {activeTab === 'hr' && (
-          <div className="flex items-center gap-2 rounded-xl border border-border/60 bg-card px-3 py-1.5 text-xs">
-            <span className="font-semibold text-muted-foreground">Commission Rate %:</span>
-            <input
-              type="number"
-              min={0}
-              max={100}
-              step={0.5}
-              value={commissionRatePct}
-              onChange={(e) => setCommissionRatePct(Math.max(0, Math.min(100, parseFloat(e.target.value) || 0)))}
-              className="w-16 rounded-lg border border-border/60 bg-background px-2 py-0.5 text-xs font-mono font-bold text-foreground text-right"
-            />
+        {activeTab === 'hr' && isAdmin && (
+          <div className="flex flex-wrap items-center gap-2.5 rounded-xl border border-primary/30 bg-card px-3.5 py-1.5 text-xs shadow-xs">
+            <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={globalOverrideEnabled}
+                onChange={(e) => setGlobalOverrideEnabled(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-border accent-primary cursor-pointer"
+              />
+              <span className="font-bold text-foreground">Global Commission Override</span>
+            </label>
+            {globalOverrideEnabled ? (
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  step={0.5}
+                  value={globalOverrideRate}
+                  onChange={(e) => setGlobalOverrideRate(Math.max(0, Math.min(100, parseFloat(e.target.value) || 0)))}
+                  className="w-16 rounded-lg border border-primary/40 bg-background px-2 py-0.5 text-xs font-mono font-bold text-primary text-right"
+                />
+                <span className="font-bold text-primary">%</span>
+                <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-700 dark:text-amber-300">
+                  Overwriting individual rates
+                </span>
+              </div>
+            ) : (
+              <span className="text-[11px] text-muted-foreground">
+                Using individual therapist rates (Admin Only)
+              </span>
+            )}
           </div>
         )}
       </div>
@@ -1281,7 +1413,7 @@ export default function TherapistServiceReportPage() {
           {activeTab === 'performance' && (
             <>
               {/* ── KPI Strip ── */}
-              <div className="grid grid-cols-2 lg:grid-cols-5 gap-3.5">
+              <div className={cn('grid grid-cols-2 gap-3.5', isAdmin ? 'lg:grid-cols-5' : 'lg:grid-cols-4')}>
             <div className="rounded-2xl border border-border/60 bg-card p-4 shadow-xs">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Total Service Value</span>
@@ -1326,16 +1458,20 @@ export default function TherapistServiceReportPage() {
               <p className="mt-1 text-[11px] text-muted-foreground">Avg {kwd(kpis.avgRevPerTherapist)} / therapist</p>
             </div>
 
-            <div className="rounded-2xl border border-border/60 bg-card p-4 shadow-xs">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Est. Commission</span>
-                <div className="grid h-8 w-8 place-items-center rounded-xl bg-sky-500/10 text-sky-600">
-                  <Percent className="h-4 w-4" />
+            {isAdmin && (
+              <div className="rounded-2xl border border-border/60 bg-card p-4 shadow-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Est. Commission</span>
+                  <div className="grid h-8 w-8 place-items-center rounded-xl bg-sky-500/10 text-sky-600">
+                    <Percent className="h-4 w-4" />
+                  </div>
                 </div>
+                <p className="mt-2 font-mono text-xl font-extrabold text-foreground">{kwd(kpis.estCommission)} <span className="text-xs font-semibold text-muted-foreground">KWD</span></p>
+                <p className="mt-1 text-[11px] text-muted-foreground">
+                  {globalOverrideEnabled ? `${globalOverrideRate}% global override` : 'Individual rates'} · {kpis.reliabilityPct.toFixed(0)}% completion
+                </p>
               </div>
-              <p className="mt-2 font-mono text-xl font-extrabold text-foreground">{kwd(kpis.estCommission)} <span className="text-xs font-semibold text-muted-foreground">KWD</span></p>
-              <p className="mt-1 text-[11px] text-muted-foreground">{commissionRatePct}% of completed · {kpis.reliabilityPct.toFixed(0)}% completion</p>
-            </div>
+            )}
           </div>
 
           {/* ── PRIMARY HORIZONTAL STACKED BAR CHART: ALL THERAPISTS BY STATUS ── */}
@@ -1551,14 +1687,15 @@ export default function TherapistServiceReportPage() {
                       <th className="px-3 py-3 text-right font-bold">Hours</th>
                       <th className="px-3 py-3 text-right font-bold">Rev/Hr</th>
                       <th className="px-3 py-3 text-right font-bold">Completion</th>
-                      <th className="px-3 py-3 text-right font-bold">Est. Comm.</th>
+                      {isAdmin && <th className="px-3 py-3 text-right font-bold text-primary">Comm. Rate</th>}
+                      {isAdmin && <th className="px-3 py-3 text-right font-bold text-primary">Est. Comm.</th>}
                       <th className="px-4 py-3 text-center font-bold">Workload</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border/40">
                     {therapistMetrics.length === 0 ? (
                       <tr>
-                        <td colSpan={14} className="px-4 py-12 text-center text-sm text-muted-foreground">
+                        <td colSpan={isAdmin ? 15 : 13} className="px-4 py-12 text-center text-sm text-muted-foreground">
                           No therapist records found for the selected filters.
                         </td>
                       </tr>
@@ -1572,7 +1709,14 @@ export default function TherapistServiceReportPage() {
                             : ratio <= 0.65
                             ? { label: 'Underutilized', cls: 'bg-sky-500/15 text-sky-700 dark:text-sky-300' }
                             : { label: 'Balanced', cls: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' };
-                        const comm = round3((t.completedRevenue * commissionRatePct) / 100);
+                        const commInfo = getTherapistCommissionInfo(t);
+                        const draftVal = draftRates[t.therapistKey];
+                        const displayRateVal = draftVal !== undefined ? draftVal : String(commInfo.individualRate);
+                        const isDirty = draftVal !== undefined && parseFloat(draftVal) !== commInfo.individualRate;
+                        const effectiveRate = commInfo.isOverridden
+                          ? commInfo.rate
+                          : (!isNaN(parseFloat(displayRateVal)) ? parseFloat(displayRateVal) : commInfo.individualRate);
+                        const comm = round3((t.completedRevenue * effectiveRate) / 100);
                         return (
                           <tr
                             key={t.therapistKey}
@@ -1604,7 +1748,57 @@ export default function TherapistServiceReportPage() {
                             <td className="px-3 py-3 text-right font-mono">{t.treatmentHours.toFixed(1)}h</td>
                             <td className="px-3 py-3 text-right font-mono">{kwd(t.revenuePerHour)}</td>
                             <td className="px-3 py-3 text-right font-mono">{t.completionRatePct.toFixed(0)}%</td>
-                            <td className="px-3 py-3 text-right font-mono font-semibold text-primary">{kwd(comm)}</td>
+                            {isAdmin && (
+                              <td className="px-3 py-3 text-right whitespace-nowrap">
+                                {commInfo.isOverridden ? (
+                                  <span className="inline-flex items-center gap-1 font-mono font-bold text-amber-600 dark:text-amber-400">
+                                    {commInfo.rate.toFixed(2)}%
+                                    <span className="rounded bg-amber-500/15 px-1 py-0.5 text-[9px] font-bold">Global</span>
+                                  </span>
+                                ) : commInfo.employeeId ? (
+                                  <div className="inline-flex items-center justify-end gap-1">
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      max={100}
+                                      step={0.5}
+                                      value={displayRateVal}
+                                      onChange={(e) =>
+                                        setDraftRates((prev) => ({ ...prev, [t.therapistKey]: e.target.value }))
+                                      }
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter' && isDirty) void handleSaveTherapistRate(t);
+                                      }}
+                                      aria-label={`Commission rate for ${t.therapistName}`}
+                                      className="w-16 rounded-lg border border-border/70 bg-background px-1.5 py-0.5 text-right font-mono text-xs font-bold text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                                    />
+                                    <span className="text-muted-foreground font-mono">%</span>
+                                    {isDirty && (
+                                      <button
+                                        type="button"
+                                        disabled={savingRateKey === t.therapistKey}
+                                        onClick={() => void handleSaveTherapistRate(t)}
+                                        title="Save individual commission rate"
+                                        className="rounded-md bg-primary p-1 text-primary-foreground hover:opacity-90 transition cursor-pointer disabled:opacity-50"
+                                      >
+                                        {savingRateKey === t.therapistKey ? (
+                                          <Loader2 className="h-3 w-3 animate-spin" />
+                                        ) : (
+                                          <Check className="h-3 w-3" />
+                                        )}
+                                      </button>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <span className="font-mono text-muted-foreground">{commInfo.individualRate.toFixed(2)}%</span>
+                                )}
+                              </td>
+                            )}
+                            {isAdmin && (
+                              <td className="px-3 py-3 text-right font-mono font-semibold text-primary whitespace-nowrap">
+                                {kwd(comm)}
+                              </td>
+                            )}
                             <td className="px-4 py-3 text-center">
                               <span className={cn('inline-block rounded-full px-2.5 py-0.5 text-[10px] font-bold', loadTag.cls)}>
                                 {loadTag.label}

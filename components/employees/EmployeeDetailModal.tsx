@@ -35,6 +35,7 @@ export interface EmployeeDetailData {
   department_name: string;
   is_therapist: boolean;
   can_do_home_service: boolean;
+  commission_rate?: number | null;
   avatar: string | null;
   hire_date: string | null;
   status: string;
@@ -231,7 +232,7 @@ type TabKey = 'overview' | 'sales' | 'marketing' | 'financials' | 'performance';
 
 export function EmployeeDetailModal({ employeeId, initialEmployee, onClose, onUpdated }: Props) {
   const token = useAppSelector((s) => s.auth.token);
-  const { canEditEmployee } = usePermissions();
+  const { canEditEmployee, isAdmin } = usePermissions();
 
   const [detail, setDetail]   = useState<EmployeeDetailData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -248,6 +249,7 @@ export function EmployeeDetailModal({ employeeId, initialEmployee, onClose, onUp
   const [editPhone, setEditPhone] = useState('');
   const [editEmail, setEditEmail] = useState('');
   const [editGender, setEditGender] = useState<'male' | 'female' | 'other' | ''>('');
+  const [editCommissionRate, setEditCommissionRate] = useState<string>('10');
   const [editAvatarPreview, setEditAvatarPreview] = useState<string | null>(null);
   const [editAvatarData, setEditAvatarData] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -360,6 +362,7 @@ export function EmployeeDetailModal({ employeeId, initialEmployee, onClose, onUp
         department_name:        String(raw.department_name ?? raw.department ?? initialEmployee?.department_name ?? 'General'),
         is_therapist:           raw.is_therapist === true || initialEmployee?.is_therapist === true,
         can_do_home_service:    raw.can_do_home_service === true || initialEmployee?.can_do_home_service === true,
+        commission_rate:        raw.commission_rate !== undefined && raw.commission_rate !== null ? Number(raw.commission_rate) : (initialEmployee?.commission_rate ?? null),
         avatar:                 (raw.avatar ?? raw.image ?? raw.photo ?? raw.profile_picture ?? initialEmployee?.avatar ?? null) as string | null,
         hire_date:              (raw.hire_date ?? raw.hired_at ?? initialEmployee?.hire_date ?? null) as string | null,
         status:                 String(raw.status ?? initialEmployee?.status ?? 'active').toLowerCase(),
@@ -434,6 +437,11 @@ export function EmployeeDetailModal({ employeeId, initialEmployee, onClose, onUp
     setEditEmail(current?.email || '');
     const g = (current?.gender || '').toLowerCase();
     setEditGender(g === 'male' || g === 'female' || g === 'other' ? (g as 'male' | 'female' | 'other') : '');
+    setEditCommissionRate(
+      current?.commission_rate !== undefined && current?.commission_rate !== null
+        ? String(current.commission_rate)
+        : '10',
+    );
     setEditAvatarPreview(current?.avatar || null);
     setEditAvatarData(null);
     setSaveError(null);
@@ -499,6 +507,16 @@ export function EmployeeDetailModal({ employeeId, initialEmployee, onClose, onUp
       payload.avatar = editAvatarData;
     }
 
+    if (isAdmin && current?.is_therapist) {
+      const parsedRate = parseFloat(editCommissionRate);
+      if (isNaN(parsedRate) || parsedRate < 0 || parsedRate > 100) {
+        setSaveError('Commission rate must be between 0 and 100%.');
+        setSaving(false);
+        return;
+      }
+      payload.commission_rate = Number(parsedRate.toFixed(2));
+    }
+
     try {
       const res = await authedFetch(`/api/v1/employees/${employeeId}`, {
         method: 'PATCH',
@@ -537,6 +555,12 @@ export function EmployeeDetailModal({ employeeId, initialEmployee, onClose, onUp
         phone: editPhone.trim() || null,
         email: editEmail.trim() || null,
         gender: editGender || null,
+        commission_rate:
+          isAdmin && current?.is_therapist
+            ? (resData?.commission_rate !== undefined && resData?.commission_rate !== null
+                ? Number(resData.commission_rate)
+                : Number(parseFloat(editCommissionRate).toFixed(2)))
+            : (current?.commission_rate ?? null),
         avatar: (resData?.avatar && typeof resData.avatar === 'string') ? resData.avatar : updatedAvatar,
       };
 
@@ -1082,6 +1106,33 @@ export function EmployeeDetailModal({ employeeId, initialEmployee, onClose, onUp
                     </div>
                   </div>
 
+                  {/* Admin-Only Therapist Commission Rate */}
+                  {isAdmin && current?.is_therapist && (
+                    <div className="rounded-2xl border border-primary/30 bg-primary/5 p-4 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <label className="text-[11px] font-bold text-primary uppercase block">
+                          Therapist Commission Rate (%)
+                        </label>
+                        <span className="rounded-full bg-primary/15 px-2 py-0.5 text-[10px] font-bold text-primary">
+                          Admin Only
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          step={0.5}
+                          value={editCommissionRate}
+                          onChange={(e) => setEditCommissionRate(e.target.value)}
+                          placeholder="10.00"
+                          className="w-32 rounded-xl border border-border bg-card px-3 py-2 text-xs font-mono font-bold text-foreground focus:outline-none focus:ring-2 focus:ring-primary/40"
+                        />
+                        <span className="text-xs font-bold text-muted-foreground">% of completed service revenue</span>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Form Footer Actions */}
                   <div className="flex items-center justify-end gap-2.5 pt-2">
                     <button
@@ -1114,13 +1165,24 @@ export function EmployeeDetailModal({ employeeId, initialEmployee, onClose, onUp
               ) : (
                 <>
                   {/* Quick Metrics Grid */}
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  <div className={cn('grid grid-cols-2 gap-3', isAdmin && current?.is_therapist ? 'sm:grid-cols-5' : 'sm:grid-cols-4')}>
                     <div className="rounded-2xl border border-border/60 bg-muted/20 p-3.5 flex flex-col">
                       <span className="text-[10px] uppercase font-bold text-muted-foreground">Department</span>
                       <span className="mt-1 text-sm font-bold text-foreground truncate">
                         {current?.department_name || 'General'}
                       </span>
                     </div>
+
+                    {isAdmin && current?.is_therapist && (
+                      <div className="rounded-2xl border border-primary/30 bg-primary/5 p-3.5 flex flex-col">
+                        <span className="text-[10px] uppercase font-bold text-primary">Commission Rate</span>
+                        <span className="mt-1 font-mono text-sm font-extrabold text-primary">
+                          {current.commission_rate !== undefined && current.commission_rate !== null
+                            ? `${Number(current.commission_rate).toFixed(2)}%`
+                            : '10.00%'}
+                        </span>
+                      </div>
+                    )}
 
                     <div className="rounded-2xl border border-border/60 bg-muted/20 p-3.5 flex flex-col">
                       <span className="text-[10px] uppercase font-bold text-muted-foreground">Hired On</span>
