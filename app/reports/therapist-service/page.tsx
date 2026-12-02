@@ -290,7 +290,7 @@ function extractAllocations(bookings: Booking[]): SessionAllocation[] {
 
       persistedLedger.forEach((entry) => {
         const thName = toCleanTherapistName(entry?.therapist_name || b.therapist_name) || 'Unassigned';
-        const thKey = String(entry?.therapist_id || thName).toLowerCase();
+        const thKey = (thName !== 'Unassigned' ? thName : String(entry?.therapist_id || 'unassigned')).toLowerCase();
         const entrySvcs: any[] = Array.isArray(entry?.services) ? entry.services : [];
         const entryAddons: any[] = Array.isArray(entry?.addons) ? entry.addons : [];
         const addonNames = entryAddons
@@ -444,15 +444,15 @@ function extractAllocations(bookings: Booking[]): SessionAllocation[] {
           const idStr = idRaw ? String(idRaw).trim() : '';
           if (!nm && !idStr) return;
           const display = nm || 'Unassigned';
-          const k = (idStr || display).toLowerCase();
+          const k = (nm || idStr || display).toLowerCase();
           if (seenTh.has(k)) return;
           seenTh.add(k);
           thList.push({ key: k, name: display });
         };
 
-        pushTh(extractTherapistName(sess.therapist_data, sess.therapist_name, sess.therapist) || b.therapist_name, sess.therapist_id || sess.therapist_data?.id || b.therapist_id);
-        pushTh(extractTherapistName(sess.secondary_therapist_data, sess.secondary_therapist_name, sess.secondary_therapist), sess.secondary_therapist_id || sess.secondary_therapist_data?.id);
-        pushTh(extractTherapistName(sess.tertiary_therapist_data, sess.tertiary_therapist_name, sess.tertiary_therapist), sess.tertiary_therapist_id || sess.tertiary_therapist_data?.id);
+        pushTh(extractTherapistName(sess.therapist_data, sess.therapist_name, sess.therapist) || b.therapist_name, sess.therapist_data?.id || sess.therapist_data?.therapist_id || sess.therapist_id || b.therapist_id);
+        pushTh(extractTherapistName(sess.secondary_therapist_data, sess.secondary_therapist_name, sess.secondary_therapist), sess.secondary_therapist_data?.id || sess.secondary_therapist_data?.therapist_id || sess.secondary_therapist_id);
+        pushTh(extractTherapistName(sess.tertiary_therapist_data, sess.tertiary_therapist_name, sess.tertiary_therapist), sess.tertiary_therapist_data?.id || sess.tertiary_therapist_data?.therapist_id || sess.tertiary_therapist_id);
 
         if (singleSess) {
           pushTh(b.secondary_therapist_name, b.secondary_therapist_id);
@@ -515,14 +515,14 @@ function extractAllocations(bookings: Booking[]): SessionAllocation[] {
       const idStr = idRaw ? String(idRaw).trim() : '';
       if (!nm && !idStr) return;
       const display = nm || 'Unassigned';
-      const k = (idStr || display).toLowerCase();
+      const k = (nm || idStr || display).toLowerCase();
       if (seenTh.has(k)) return;
       seenTh.add(k);
       thList.push({ key: k, name: display });
     };
-    pushTh(b.therapist_name, b.therapist_id);
-    pushTh(b.secondary_therapist_name, b.secondary_therapist_id);
-    pushTh(extractTherapistName(raw.tertiary_therapist_data, raw.tertiary_therapist_name, raw.tertiary_therapist), raw.tertiary_therapist_id || raw.tertiary_therapist_data?.id);
+    pushTh(b.therapist_name, raw.therapist_data?.id || raw.therapist_data?.therapist_id || b.therapist_id);
+    pushTh(b.secondary_therapist_name, raw.secondary_therapist_data?.id || raw.secondary_therapist_data?.therapist_id || b.secondary_therapist_id);
+    pushTh(extractTherapistName(raw.tertiary_therapist_data, raw.tertiary_therapist_name, raw.tertiary_therapist), raw.tertiary_therapist_data?.id || raw.tertiary_therapist_data?.therapist_id || raw.tertiary_therapist_id);
     if (thList.length === 0) thList.push({ key: 'unassigned', name: 'Unassigned' });
 
     const bkAddons: any[] = Array.isArray(raw.addons) ? raw.addons : [];

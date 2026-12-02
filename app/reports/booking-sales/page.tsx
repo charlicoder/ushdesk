@@ -76,7 +76,7 @@ interface SalesLineRow {
   bookingId: string;
   booking: Booking;
   dateIso: string;         // YYYY-MM-DD (Kuwait)
-  dateDisplay: string;     // DD/MM/YYYY
+  dateDisplay: string;     // MM/DD/YYYY
   document: string;        // Booking # / Invoice #
   client: string;          // Customer name
   branchName: string;      // Normalized branch name
@@ -136,11 +136,11 @@ const dateKey = (raw: string | null | undefined): string => {
   return isNaN(d.getTime()) ? s.slice(0, 10) : d.toLocaleDateString('en-CA', { timeZone: TZ });
 };
 
-/** Formats YYYY-MM-DD as "DD/MM/YYYY" (matches old report) */
+/** Formats YYYY-MM-DD as "MM/DD/YYYY" */
 const fmtSlashDate = (iso: string): string => {
   if (!iso || iso.length < 10) return '—';
   const [y, m, d] = iso.slice(0, 10).split('-');
-  return `${d}/${m}/${y}`;
+  return `${m}/${d}/${y}`;
 };
 
 /** Formats YYYY-MM-DD as "1 October 2026" (matches Start/End header in old report) */
@@ -151,7 +151,7 @@ const fmtLongDate = (iso: string): string => {
   return d.toLocaleDateString('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'long', year: 'numeric' });
 };
 
-/** Formats current Kuwait timestamp as "DD/MM/YYYY HH:mm" (matches footer in old report) */
+/** Formats current Kuwait timestamp as "MM/DD/YYYY HH:mm" */
 const fmtGeneratedAt = (date: Date): string => {
   const parts = new Intl.DateTimeFormat('en-GB', {
     timeZone: TZ,
@@ -163,7 +163,7 @@ const fmtGeneratedAt = (date: Date): string => {
     hour12: false,
   }).formatToParts(date);
   const get = (t: string) => parts.find((p) => p.type === t)?.value ?? '';
-  return `${get('day')}/${get('month')}/${get('year')} ${get('hour')}:${get('minute')}`;
+  return `${get('month')}/${get('day')}/${get('year')} ${get('hour')}:${get('minute')}`;
 };
 
 function classifyBooking(b: Booking): { itemCategory: ItemCategoryKey; itemLabel: 'Spa' | 'Voucher' | 'Course'; paymentType: PaymentTypeKey } {
