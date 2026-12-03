@@ -1,13 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 
-import { getProxyHeaders } from '@/lib/proxy';
+import { getApiBaseUrl, getBooknpayPath, getProxyHeaders } from '@/lib/proxy';
 import { cachedVoucherGet } from '@/lib/voucherProxy';
 
 export const dynamic = 'force-dynamic';
 
-const BASE_URL = process.env['API_BASE_URL'] ?? 'https://apidev.ushspa.co';
-
-const UPSTREAM_URL = `${BASE_URL}/booknpay/api/v1/vouchers/`;
+function getUpstreamUrl(): string {
+  return `${getApiBaseUrl()}${getBooknpayPath()}/api/v1/vouchers/`;
+}
 
 /**
  * GET /booknpay/api/v1/vouchers
@@ -21,7 +21,8 @@ export async function GET(req: NextRequest) {
   }
 
   const qs  = req.nextUrl.searchParams.toString();
-  const url = qs ? `${UPSTREAM_URL}?${qs}` : UPSTREAM_URL;
+  const base = getUpstreamUrl();
+  const url = qs ? `${base}?${qs}` : base;
 
   try {
     const upstream = await fetch(url, {
@@ -57,7 +58,8 @@ export async function POST(req: NextRequest) {
     sp.set('customer_id', String(body.sender_id || body.sender || body.customer_id));
   }
   const qs = sp.toString();
-  const url = qs ? `${UPSTREAM_URL}?${qs}` : UPSTREAM_URL;
+  const base = getUpstreamUrl();
+  const url = qs ? `${base}?${qs}` : base;
 
   try {
     const upstream = await fetch(url, {

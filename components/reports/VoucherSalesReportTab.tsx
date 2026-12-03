@@ -430,7 +430,7 @@ export function VoucherSalesReportTab() {
       const excludeQuery = 'exclude_statuses=pending,payment_pending,created,cancelled,canceled';
       const [branchRes, firstVoucherRes] = await Promise.all([
         authedFetch('/api/v1/branches/?page_size=200').catch(() => null),
-        authedFetch(`/booknpay/api/v1/vouchers/?page=1&page_size=1000&${excludeQuery}`),
+        authedFetch(`/booknpay/api/v1/vouchers/?page=1&page_size=100&${excludeQuery}`),
       ]);
 
       // Parse branches
@@ -461,9 +461,9 @@ export function VoucherSalesReportTab() {
       const allItems: FullVoucher[] = [...firstItems];
       if (totalPages > 1) {
         const restPromises: Promise<FullVoucher[]>[] = [];
-        for (let p = 2; p <= Math.min(totalPages, 20); p++) {
+        for (let p = 2; p <= Math.min(totalPages, 50); p++) {
           restPromises.push(
-            authedFetch(`/booknpay/api/v1/vouchers/?page=${p}&page_size=1000&${excludeQuery}`)
+            authedFetch(`/booknpay/api/v1/vouchers/?page=${p}&page_size=100&${excludeQuery}`)
               .then((r) => (r.ok ? r.json() : { data: [] }))
               .then((j) => (Array.isArray(j) ? j : (j?.data ?? j?.results ?? [])))
               .catch(() => []),
