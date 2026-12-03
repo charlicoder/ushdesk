@@ -617,10 +617,12 @@ function expandCompletedBookings(bookings: Booking[]): SalesLineRow[] {
         const entryTotal = round3(num(entry?.total_price) * ledgerScale);
 
         const subItems: SubItem[] = [];
+        const baseSvcNames: string[] = [];
 
         if (entrySvcs.length > 0) {
           for (const sv of entrySvcs) {
             const svName = String(sv?.name || '').trim() || String(b.service_name || 'Spa Service').trim();
+            baseSvcNames.push(svName);
             const svId = String(sv?.service_id ?? sv?.id ?? '').trim().toLowerCase();
             const catPrice = serviceCatMap.get(svId) ?? serviceCatMap.get(svName.toLowerCase()) ?? 0;
             const explicitPrice = num(sv?.price);
@@ -639,12 +641,15 @@ function expandCompletedBookings(bookings: Booking[]): SalesLineRow[] {
           }
         } else {
           const fallbackName = String(entry?.package_name || packageName || b.service_name || 'Spa Service').trim();
+          baseSvcNames.push(fallbackName);
           subItems.push({
             label: fallbackName,
             weight: num(entry?.services_price) || entryTotal,
             durationMinutes: Number(entry?.duration_minutes ?? 0) || undefined,
           });
         }
+
+        const baseSvcContext = baseSvcNames.filter(Boolean).join(' + ');
 
         for (const a of entryAddons) {
           const adName = String(a?.name || a?.addon_name || '').trim();
@@ -654,15 +659,16 @@ function expandCompletedBookings(bookings: Booking[]): SalesLineRow[] {
           const catPrice = addonCatMap.get(adId) ?? addonCatMap.get(adName.toLowerCase()) ?? 0;
           const weight = explicitPrice > 0 ? explicitPrice : catPrice;
           subItems.push({
-            label: `${adName} (Add-on)`,
+            label: baseSvcContext ? `${adName} (Add-on) - ${baseSvcContext}` : `${adName} (Add-on)`,
             weight,
             durationMinutes: Number(a?.duration_minutes ?? 0) || undefined,
           });
         }
 
         if (extraMins > 0 || extraPrice > 0) {
+          const exBase = extraMins > 0 ? `Extra Minutes (+${extraMins}m)` : 'Extra Minutes';
           subItems.push({
-            label: extraMins > 0 ? `Extra Minutes (+${extraMins}m)` : 'Extra Minutes',
+            label: baseSvcContext ? `${exBase} - ${baseSvcContext}` : exBase,
             weight: extraPrice > 0 ? extraPrice : extraMins,
             durationMinutes: extraMins > 0 ? extraMins : undefined,
           });
@@ -751,9 +757,11 @@ function expandCompletedBookings(bookings: Booking[]): SalesLineRow[] {
         const sExtraPrice = num(sess?.discounted_extra_price ?? sess?.price_for_extra_minutes ?? sess?.extra_price ?? (singleSess ? origExtra : 0));
 
         const subItems: SubItem[] = [];
+        const baseSvcNames: string[] = [];
         if (sSvcs.length > 0) {
           for (const sv of sSvcs) {
             const svName = String(sv?.service_data?.name || sv?.service_name || sv?.name || '').trim() || String(b.service_name || 'Spa Service').trim();
+            baseSvcNames.push(svName);
             const catPrice = resolveSvcCatalogPrice(sv);
             const explicitPrice = num(sv?.discounted_price ?? sv?.total_price ?? sv?.price ?? sv?.base_price);
             const weight = isPackage
@@ -770,12 +778,16 @@ function expandCompletedBookings(bookings: Booking[]): SalesLineRow[] {
             });
           }
         } else {
+          const fallbackName = String(sess?.service_name || b.service_name || 'Spa Service').trim();
+          baseSvcNames.push(fallbackName);
           subItems.push({
-            label: String(sess?.service_name || b.service_name || 'Spa Service').trim(),
+            label: fallbackName,
             weight: 1,
             durationMinutes: Number(sess?.total_session_duration ?? sess?.duration_minutes ?? 0) || undefined,
           });
         }
+
+        const baseSvcContext = baseSvcNames.filter(Boolean).join(' + ');
 
         for (const a of sAddons) {
           const adName = String(a?.name || a?.addon_name || '').trim();
@@ -787,15 +799,16 @@ function expandCompletedBookings(bookings: Booking[]): SalesLineRow[] {
             ? (catPrice > 0 ? catPrice : explicitPrice)
             : (explicitPrice > 0 ? explicitPrice : catPrice);
           subItems.push({
-            label: `${adName} (Add-on)`,
+            label: baseSvcContext ? `${adName} (Add-on) - ${baseSvcContext}` : `${adName} (Add-on)`,
             weight,
             durationMinutes: Number(a?.duration_minutes ?? 0) || undefined,
           });
         }
 
         if (sExtraMins > 0 || sExtraPrice > 0) {
+          const exBase = sExtraMins > 0 ? `Extra Minutes (+${sExtraMins}m)` : 'Extra Minutes';
           subItems.push({
-            label: sExtraMins > 0 ? `Extra Minutes (+${sExtraMins}m)` : 'Extra Minutes',
+            label: baseSvcContext ? `${exBase} - ${baseSvcContext}` : exBase,
             weight: sExtraPrice > 0 ? sExtraPrice : sExtraMins,
             durationMinutes: sExtraMins > 0 ? sExtraMins : undefined,
           });
@@ -817,9 +830,11 @@ function expandCompletedBookings(bookings: Booking[]): SalesLineRow[] {
       const bkExtraMins = Number(raw.extra_minutes ?? b.extra_minutes ?? 0) || 0;
 
       const subItems: SubItem[] = [];
+      const baseSvcNames: string[] = [];
       if (rawSvcs.length > 0) {
         for (const sv of rawSvcs) {
           const svName = String(sv?.service_data?.name || sv?.service_name || sv?.name || '').trim() || String(b.service_name || 'Spa Service').trim();
+          baseSvcNames.push(svName);
           const catPrice = resolveSvcCatalogPrice(sv);
           const explicitPrice = num(sv?.discounted_price ?? sv?.total_price ?? sv?.price ?? sv?.base_price);
           const weight = isPackage ? (catPrice > 0 ? catPrice : explicitPrice) : (explicitPrice > 0 ? explicitPrice : catPrice);
@@ -830,12 +845,15 @@ function expandCompletedBookings(bookings: Booking[]): SalesLineRow[] {
           });
         }
       } else {
+        const fallbackName = String(b.service_name || 'Spa Service').trim();
+        baseSvcNames.push(fallbackName);
         subItems.push({
-          label: String(b.service_name || 'Spa Service').trim(),
+          label: fallbackName,
           weight: Math.max(0, origArr || bookingTotal),
           durationMinutes: Number(raw.total_duration ?? raw.duration_minutes ?? b.duration_minutes ?? 0) || undefined,
         });
       }
+      const baseSvcContext = baseSvcNames.filter(Boolean).join(' + ');
       for (const a of bkAddons) {
         const adName = String(a?.name || a?.addon_name || '').trim();
         if (!adName) continue;
@@ -843,14 +861,15 @@ function expandCompletedBookings(bookings: Booking[]): SalesLineRow[] {
         const explicitPrice = num(a?.discounted_price ?? a?.price ?? a?.base_price);
         const catPrice = addonCatMap.get(adId) ?? addonCatMap.get(adName.toLowerCase()) ?? 0;
         subItems.push({
-          label: `${adName} (Add-on)`,
+          label: baseSvcContext ? `${adName} (Add-on) - ${baseSvcContext}` : `${adName} (Add-on)`,
           weight: isPackage ? (catPrice > 0 ? catPrice : explicitPrice) : (explicitPrice > 0 ? explicitPrice : catPrice),
           durationMinutes: Number(a?.duration_minutes ?? 0) || undefined,
         });
       }
       if (bkExtraMins > 0 || origExtra > 0) {
+        const exBase = bkExtraMins > 0 ? `Extra Minutes (+${bkExtraMins}m)` : 'Extra Minutes';
         subItems.push({
-          label: bkExtraMins > 0 ? `Extra Minutes (+${bkExtraMins}m)` : 'Extra Minutes',
+          label: baseSvcContext ? `${exBase} - ${baseSvcContext}` : exBase,
           weight: origExtra > 0 ? origExtra : bkExtraMins,
           durationMinutes: bkExtraMins > 0 ? bkExtraMins : undefined,
         });
