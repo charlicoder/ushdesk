@@ -1247,8 +1247,13 @@ interface CustomerAnalytics {
   gift_vouchers: {
     total_count: number;
     sent_count: number;
+    sent_paid_count?: number;
+    pending_count?: number;
+    pending_amount?: number;
     received_count: number;
+    received_vouchers_value?: number;
     active_count: number;
+    active_value?: number;
     redeemed_count: number;
     total_spent_on_vouchers: number;
     currency: string;
@@ -1279,6 +1284,8 @@ interface CustomerAnalytics {
     total_spent: number;
     total_spent_bookings: number;
     total_spent_vouchers: number;
+    received_vouchers_value?: number;
+    pending_vouchers_amount?: number;
     total_refunded: number;
     net_revenue: number;
     average_order_value: number;
@@ -1467,6 +1474,11 @@ function CustomerDetailsModal({
                     `${(analytics?.financials?.total_spent ?? 0).toFixed(3)} KWD`
                   )}
                 </p>
+                {!loadingAnalytics && (analytics?.gift_vouchers?.received_vouchers_value ?? 0) > 0 && (
+                  <p className="text-[10px] font-semibold text-purple-600 dark:text-purple-400 truncate" title="Gift voucher value received (paid by sender)">
+                    +{(analytics?.gift_vouchers?.received_vouchers_value ?? 0).toFixed(3)} KWD gifted
+                  </p>
+                )}
               </div>
             </div>
 
@@ -1769,8 +1781,16 @@ function CustomerDetailsModal({
                     {(analytics?.financials?.total_spent_vouchers ?? 0).toFixed(3)} <span className="text-xs font-bold text-muted-foreground">KWD</span>
                   </p>
                   <p className="text-[11px] text-muted-foreground mt-1">
-                    From {analytics?.gift_vouchers?.sent_count ?? 0} purchased vouchers
+                    From {analytics?.gift_vouchers?.sent_paid_count ?? analytics?.gift_vouchers?.sent_count ?? 0} paid purchased vouchers
+                    {(analytics?.gift_vouchers?.pending_count ?? 0) > 0 && (
+                      <span> · {analytics?.gift_vouchers?.pending_count} pending ({(analytics?.gift_vouchers?.pending_amount ?? 0).toFixed(3)} KWD)</span>
+                    )}
                   </p>
+                  {(analytics?.gift_vouchers?.received_vouchers_value ?? 0) > 0 && (
+                    <p className="text-[11px] font-semibold text-purple-600 dark:text-purple-400 mt-0.5">
+                      Received gift value: {(analytics?.gift_vouchers?.received_vouchers_value ?? 0).toFixed(3)} KWD (paid by sender)
+                    </p>
+                  )}
                 </div>
 
                 <div className="p-4 rounded-2xl border border-border bg-muted/20">
@@ -1888,7 +1908,10 @@ function CustomerDetailsModal({
                     {analytics?.gift_vouchers?.sent_count ?? 0} vouchers
                   </p>
                   <p className="text-[10px] text-muted-foreground">
-                    Spend: {(analytics?.gift_vouchers?.total_spent_on_vouchers ?? 0).toFixed(3)} KWD
+                    Paid spend: {(analytics?.gift_vouchers?.total_spent_on_vouchers ?? 0).toFixed(3)} KWD
+                    {(analytics?.gift_vouchers?.pending_count ?? 0) > 0 && (
+                      <span> · {analytics?.gift_vouchers?.pending_count} pending</span>
+                    )}
                   </p>
                 </div>
 
@@ -1897,7 +1920,11 @@ function CustomerDetailsModal({
                   <p className="text-lg font-black text-foreground mt-1">
                     {analytics?.gift_vouchers?.received_count ?? 0} vouchers
                   </p>
-                  <p className="text-[10px] text-muted-foreground">Gifted by others to this customer</p>
+                  <p className="text-[10px] text-muted-foreground">
+                    {(analytics?.gift_vouchers?.received_vouchers_value ?? 0) > 0
+                      ? `Gift value: ${(analytics?.gift_vouchers?.received_vouchers_value ?? 0).toFixed(3)} KWD (paid by sender)`
+                      : 'Gifted by others to this customer'}
+                  </p>
                 </div>
 
                 <div className="p-3.5 rounded-2xl border border-border bg-muted/20">
@@ -1905,7 +1932,11 @@ function CustomerDetailsModal({
                   <p className="text-lg font-black text-emerald-600 dark:text-emerald-400 mt-1">
                     {analytics?.gift_vouchers?.active_count ?? 0}
                   </p>
-                  <p className="text-[10px] text-muted-foreground">Ready for redemption</p>
+                  <p className="text-[10px] text-muted-foreground">
+                    {(analytics?.gift_vouchers?.active_value ?? 0) > 0
+                      ? `Value: ${(analytics?.gift_vouchers?.active_value ?? 0).toFixed(3)} KWD · Ready to redeem`
+                      : 'Ready for redemption'}
+                  </p>
                 </div>
 
                 <div className="p-3.5 rounded-2xl border border-border bg-muted/20">

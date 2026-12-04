@@ -88,6 +88,7 @@ export function Sidebar() {
     ushspa:       pathname.startsWith('/branches') || pathname.startsWith('/customers') || pathname.startsWith('/products') || pathname.startsWith('/services') || pathname.startsWith('/courses') || pathname.startsWith('/employees') || pathname.startsWith('/feedback'),
     vendors:      pathname.startsWith('/vendors'),
     reports:      pathname.startsWith('/reports'),
+    analytics:    pathname.startsWith('/analytics'),
   });
 
   const items: NavItem[] = [
@@ -178,6 +179,15 @@ export function Sidebar() {
         { href: '/reports/gift-voucher',      label: 'Gift Voucher Report',      icon: Gift,            permission: PERMISSIONS.REPORTS_GIFT_VOUCHER },
         { href: '/reports/booking-sales',     label: 'Booking Sales Report',     icon: Receipt,         permission: PERMISSIONS.REPORTS_BOOKING_SALES },
         { href: '/reports/therapist-service', label: 'Therapist Service Report', icon: UserCheck,       permission: PERMISSIONS.REPORTS_THERAPIST_SERVICE },
+      ],
+    },
+    {
+      href: '/analytics',
+      label: 'Analytics',
+      icon: TrendingUp,
+      permission: PERMISSIONS.ANALYTICS,
+      children: [
+        { href: '/analytics/customers', label: 'Customers', icon: Users, permission: PERMISSIONS.ANALYTICS_CUSTOMERS },
       ],
     },
     {

@@ -89,6 +89,11 @@ export const PERMISSIONS = {
   REPORTS_BOOKING_SALES:     'deskmenu.reports.booking_sales',
   REPORTS_THERAPIST_SERVICE: 'deskmenu.reports.therapist_service',
 
+  // ── Analytics menu & submenus ────────────────────────────────────────────────
+  ANALYTICS:                 'deskmenu.analytics',
+  ANALYTICS_CUSTOMERS:       'deskmenu.analytics.customers',
+  ANALYTICS_SYNC:            'deskmenu.analytics.sync',
+
   // ── Therapist Commission permissions ─────────────────────────────────────────
   THERAPIST_COMMISSION_VIEW:   'deskmenu.therapist.commission.view',
   THERAPIST_COMMISSION_UPDATE: 'deskmenu.therapist.commission.update',

@@ -11,7 +11,11 @@ export async function GET(
 ) {
   const { id } = await params;
   const phone = req.nextUrl.searchParams.get('phone') || '';
-  const queryStr = phone ? `?phone=${encodeURIComponent(phone)}` : '';
+  const refresh = req.nextUrl.searchParams.get('refresh') || '';
+  const qsParams = new URLSearchParams();
+  if (phone) qsParams.set('phone', phone);
+  if (refresh) qsParams.set('refresh', refresh);
+  const queryStr = qsParams.toString() ? `?${qsParams.toString()}` : '';
   const headers = getProxyHeaders(req);
 
   // 1. Try unified upstream endpoint from ushbooknpay
@@ -74,17 +78,30 @@ export async function GET(
       else if (Array.isArray(val?.data)) vouchersList = val.data;
     }
 
+    const normDigits = (raw: unknown) => {
+      let d = String(raw ?? '').replace(/\D/g, '');
+      if (d.startsWith('00')) d = d.slice(2);
+      if (d.length === 8) d = `965${d}`;
+      return d;
+    };
+    const phoneDigits = normDigits(phone);
+
     const sentVouchers = vouchersList.filter((v) => {
       const sId = String(v?.sender_id ?? (v?.sender_data?.id ?? ''));
-      return sId && sId.toLowerCase() === id.toLowerCase();
+      if (sId && sId.toLowerCase() === id.toLowerCase()) return true;
+      if (phoneDigits) {
+        const sDigits = normDigits(v?.sender_data?.phone_number ?? v?.sender_data?.mobile ?? v?.sender_phone ?? '');
+        if (sDigits && sDigits === phoneDigits) return true;
+      }
+      return false;
     });
 
     const receivedVouchers = vouchersList.filter((v) => {
       const rId = String(v?.recipient_id ?? (v?.recipient_data?.id ?? ''));
       if (rId && rId.toLowerCase() === id.toLowerCase()) return true;
-      if (phone) {
-        const rPhone = String(v?.recipient_phone ?? v?.recipient_data?.phone_number ?? '');
-        if (rPhone && (rPhone.includes(phone) || phone.includes(rPhone))) return true;
+      if (phoneDigits) {
+        const rDigits = normDigits(v?.recipient_phone ?? v?.recipient_data?.phone_number ?? v?.recipient_data?.mobile ?? '');
+        if (rDigits && rDigits === phoneDigits) return true;
       }
       return false;
     });
@@ -93,16 +110,31 @@ export async function GET(
     const sentIds = new Set(sentVouchers.map((v) => String(v.id)));
     const uniqueReceived = receivedVouchers.filter((v) => !sentIds.has(String(v.id)));
 
-    const sentSpent = sentVouchers
-      .filter((v) => !['cancelled', 'expired'].includes(String(v?.status).toLowerCase()))
-      .reduce((acc, v) => acc + (parseFloat(v?.total_amount) || 0), 0);
+    const PAID_VOUCHER_STATUSES = new Set(['active', 'scheduled', 'redeemed', 'partially_redeemed', 'expired']);
+    const PENDING_VOUCHER_STATUSES = new Set(['payment_pending', 'pending', 'created']);
 
-    const bookingSpent = custBookings
-      .filter((b) => String(b?.status).toLowerCase() === 'completed' || ['paid', 'success'].includes(String(b?.payment_status).toLowerCase()))
-      .reduce((acc, b) => acc + (parseFloat(b?.total_amount) || 0), 0);
+    const sentPaidVouchers = sentVouchers.filter((v) => PAID_VOUCHER_STATUSES.has(String(v?.status).toLowerCase()));
+    const sentPendingVouchers = sentVouchers.filter((v) => PENDING_VOUCHER_STATUSES.has(String(v?.status).toLowerCase()));
+    const receivedPaidVouchers = uniqueReceived.filter((v) => PAID_VOUCHER_STATUSES.has(String(v?.status).toLowerCase()));
+
+    const sentSpent = sentPaidVouchers.reduce((acc, v) => acc + (parseFloat(v?.total_amount) || 0), 0);
+    const pendingVouchersAmount = sentPendingVouchers.reduce((acc, v) => acc + (parseFloat(v?.total_amount) || 0), 0);
+    const receivedVouchersValue = receivedPaidVouchers.reduce((acc, v) => acc + (parseFloat(v?.total_amount) || 0), 0);
+
+    const allCustVouchers = sentVouchers.concat(uniqueReceived);
+    const activeVouchers = allCustVouchers.filter((v) => ['active', 'scheduled'].includes(String(v?.status).toLowerCase()));
+    const activeVouchersValue = activeVouchers.reduce((acc, v) => acc + (parseFloat(v?.total_amount) || 0), 0);
+
+    const paidBookings = custBookings.filter(
+      (b) =>
+        String(b?.status).toLowerCase() !== 'cancelled' &&
+        String(b?.payment_type || '').toLowerCase() !== 'gift_voucher' &&
+        (String(b?.status).toLowerCase() === 'completed' || ['paid', 'success'].includes(String(b?.payment_status).toLowerCase())),
+    );
+    const bookingSpent = paidBookings.reduce((acc, b) => acc + (parseFloat(b?.total_amount) || 0), 0);
 
     const totalSpent = Number((bookingSpent + sentSpent).toFixed(3));
-    const totalOrders = completedBookings.length + sentVouchers.length;
+    const totalOrders = paidBookings.length + sentPaidVouchers.length;
     const avgOrderValue = totalOrders > 0 ? Number((totalSpent / totalOrders).toFixed(3)) : 0;
 
     // Parse loyalty
@@ -212,9 +244,14 @@ export async function GET(
       gift_vouchers: {
         total_count: sentVouchers.length + uniqueReceived.length,
         sent_count: sentVouchers.length,
+        sent_paid_count: sentPaidVouchers.length,
+        pending_count: sentPendingVouchers.length,
+        pending_amount: Number(pendingVouchersAmount.toFixed(3)),
         received_count: uniqueReceived.length,
-        active_count: sentVouchers.concat(uniqueReceived).filter((v) => String(v?.status).toLowerCase() === 'active').length,
-        redeemed_count: sentVouchers.concat(uniqueReceived).filter((v) => String(v?.status).toLowerCase() === 'redeemed').length,
+        received_vouchers_value: Number(receivedVouchersValue.toFixed(3)),
+        active_count: activeVouchers.length,
+        active_value: Number(activeVouchersValue.toFixed(3)),
+        redeemed_count: allCustVouchers.filter((v) => ['redeemed', 'partially_redeemed'].includes(String(v?.status).toLowerCase())).length,
         total_spent_on_vouchers: Number(sentSpent.toFixed(3)),
         currency: 'KWD',
         sent_vouchers: sentVouchers.slice(0, 10).map((v) => ({
@@ -244,6 +281,8 @@ export async function GET(
         total_spent: totalSpent,
         total_spent_bookings: Number(bookingSpent.toFixed(3)),
         total_spent_vouchers: Number(sentSpent.toFixed(3)),
+        received_vouchers_value: Number(receivedVouchersValue.toFixed(3)),
+        pending_vouchers_amount: Number(pendingVouchersAmount.toFixed(3)),
         total_refunded: 0,
         net_revenue: totalSpent,
         average_order_value: avgOrderValue,
