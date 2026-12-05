@@ -900,6 +900,7 @@ export function hasPermission(
       permissions.includes(PERMISSIONS.APPOINTMENTS_GIFT_VOUCHER)
     );
   }
+  // Reports menu & submenus: strictly admin (handled above) or explicit Reports permission
   if (
     permission === PERMISSIONS.REPORTS ||
     permission === PERMISSIONS.REPORTS_OVERVIEW ||
@@ -907,18 +908,19 @@ export function hasPermission(
     permission === PERMISSIONS.REPORTS_BOOKING_SALES ||
     permission === PERMISSIONS.REPORTS_THERAPIST_SERVICE
   ) {
-    if (
-      isSpaDirectorRole(roleInfo, user) ||
-      isRefundsAndFinancePermittedRole(roleInfo, user) ||
-      isBranchManagerRole(roleInfo, user)
-    ) {
-      return true;
-    }
     return (
       permissions.includes(permission) ||
-      permissions.includes(PERMISSIONS.APPOINTMENTS_GIFT_VOUCHER_REPORT) ||
-      permissions.includes(PERMISSIONS.APPOINTMENTS_GIFT_VOUCHER) ||
-      permissions.includes(PERMISSIONS.BOOKINGS_BOOKING_REPORT)
+      permissions.includes(PERMISSIONS.REPORTS)
+    );
+  }
+  // Analytics menu & submenus: strictly admin (handled above) or explicit Analytics permission
+  if (
+    permission === PERMISSIONS.ANALYTICS ||
+    permission === PERMISSIONS.ANALYTICS_CUSTOMERS
+  ) {
+    return (
+      permissions.includes(permission) ||
+      permissions.includes(PERMISSIONS.ANALYTICS)
     );
   }
   return permissions.includes(permission);
