@@ -184,7 +184,10 @@ function AuthGuard({ children }: { children: React.ReactNode }) {
   // While hydrating, show nothing (prevents flash)
   if (!initialized || therapistBlocked) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-background">
+      <div
+        suppressHydrationWarning
+        className="min-h-screen flex items-center justify-center bg-background"
+      >
         <span className="h-8 w-8 animate-spin rounded-full border-2 border-primary border-t-transparent" />
       </div>
     );

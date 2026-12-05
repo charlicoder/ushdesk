@@ -29,6 +29,7 @@ import {
   CheckCircle2,
   Check,
   Eye,
+  FileSpreadsheet,
   X,
 } from 'lucide-react';
 import { DashboardShell } from '@/components/dashboard/shell';
@@ -39,6 +40,10 @@ import { normalise, extractTherapistName, type Booking } from '@/components/book
 import { normalizeBranchName } from '@/lib/branches';
 import { formatReportDate } from '@/lib/reportDate';
 import { usePermissions } from '@/hooks/use-permissions';
+import {
+  TherapistCommissionWizard,
+  type CommissionEligibleTherapist,
+} from '@/components/reports/TherapistCommissionWizard';
 
 // ── Types & Constants ──────────────────────────────────────────────────────────
 
@@ -647,6 +652,7 @@ export default function TherapistServiceReportPage() {
   const [globalOverrideEnabled, setGlobalOverrideEnabled] = useState<boolean>(false);
   const [globalOverrideRate, setGlobalOverrideRate] = useState<number>(10);
   const [selectedTherapists, setSelectedTherapists] = useState<string[]>([]);
+  const [showCommissionWizard, setShowCommissionWizard] = useState(false);
   const [drilldown, setDrilldown] = useState<{
     therapistKey: string;
     therapistName: string;
@@ -917,6 +923,33 @@ export default function TherapistServiceReportPage() {
     },
     [therapistProfiles, globalOverrideEnabled, globalOverrideRate],
   );
+
+  // Eligible therapists & filtered bookings for the Service Commission Report Wizard
+  // (strictly scoped to the active date range & page filters, using each therapist's individual rate)
+  const eligibleCommissionTherapists = useMemo<CommissionEligibleTherapist[]>(
+    () =>
+      therapistMetrics
+        .filter((t) => t.completedSessions > 0 && t.completedRevenue > 0)
+        .map((t) => ({
+          key: t.therapistKey,
+          name: t.therapistName,
+          firstName: t.therapistFirstName,
+          branches: t.branches,
+          completedSessions: t.completedSessions,
+          completedRevenue: t.completedRevenue,
+          rate: getTherapistCommissionInfo(t).individualRate,
+        })),
+    [therapistMetrics, getTherapistCommissionInfo],
+  );
+
+  const filteredBookingsForCommission = useMemo(() => {
+    const allowedIds = new Set(
+      scopedAllocations
+        .filter((a) => a.status === 'completed')
+        .map((a) => a.bookingId),
+    );
+    return bookings.filter((b) => allowedIds.has(b.id));
+  }, [bookings, scopedAllocations]);
 
   const handleSaveTherapistRate = async (t: TherapistMetrics) => {
     if (!canUpdateTherapistCommission) return;
@@ -1205,12 +1238,12 @@ export default function TherapistServiceReportPage() {
         </div>
       </div>
 
-      {/* ── MAIN PAGE TABS: THERAPIST SERVICE PERFORMANCE / HR & PRODUCTIVITY ── */}
+      {/* ── MAIN PAGE TABS: THERAPIST SERVICE PERFORMANCE / HR & FINANCE ── */}
       <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
         <div className="inline-flex items-center rounded-2xl border border-border/60 bg-card p-1.5 gap-1 shadow-xs">
           {[
             { id: 'performance' as const, label: 'Therapist Service Performance', Icon: BarChart3 },
-            { id: 'hr' as const,          label: 'HR & Productivity',             Icon: Users },
+            { id: 'hr' as const,          label: 'HR & Finance',                  Icon: Users },
           ].map(({ id, label, Icon }) => (
             <button
               key={id}
@@ -1624,14 +1657,14 @@ export default function TherapistServiceReportPage() {
             </>
           )}
 
-          {/* ── TAB 2: HR & PRODUCTIVITY LEADERBOARD TABLE ── */}
+          {/* ── TAB 2: HR & FINANCE LEADERBOARD TABLE ── */}
           {activeTab === 'hr' && (
             <div className="rounded-2xl border border-border/60 bg-card shadow-xs overflow-hidden">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-5 py-4 border-b border-border/40">
                 <div>
                   <h3 className="text-sm font-bold text-foreground flex items-center gap-2">
                     <Award className="h-4 w-4 text-primary" />
-                    HR &amp; Therapist Productivity Leaderboard
+                    HR &amp; Finance Leaderboard
                   </h3>
                   <p className="text-xs text-muted-foreground mt-0.5">
                     Workload balance, treatment hours, yield per hour, completion reliability, and commission estimates · Team Avg: {kpis.avgHoursPerTherapist.toFixed(1)}h · {kwd(kpis.avgRevPerTherapist)} KWD
@@ -1640,6 +1673,17 @@ export default function TherapistServiceReportPage() {
 
                 {/* Selection & Export controls */}
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {canViewTherapistCommission && (
+                    <button
+                      type="button"
+                      onClick={() => setShowCommissionWizard(true)}
+                      disabled={eligibleCommissionTherapists.length === 0}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-emerald-700 transition cursor-pointer disabled:opacity-50 shadow-xs"
+                    >
+                      <FileSpreadsheet className="h-3.5 w-3.5" />
+                      Generate Service Commission Report
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={toggleSelectAllTherapists}
@@ -2069,6 +2113,15 @@ export default function TherapistServiceReportPage() {
             </div>
           </div>
         </div>
+      )}
+      {showCommissionWizard && (
+        <TherapistCommissionWizard
+          bookings={filteredBookingsForCommission}
+          fromDate={fromDate}
+          toDate={toDate}
+          eligibleTherapists={eligibleCommissionTherapists}
+          onClose={() => setShowCommissionWizard(false)}
+        />
       )}
     </DashboardShell>
   );
