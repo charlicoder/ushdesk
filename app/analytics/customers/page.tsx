@@ -2,18 +2,31 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import {
   AlertTriangle,
   ArrowUpRight,
   BarChart3,
   Calendar,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Copy,
   Crown,
   Download,
   Eye,
-  Globe,
   Gift,
+  Globe,
+  Home,
   Lightbulb,
   Lock,
   Mail,
@@ -25,7 +38,6 @@ import {
   Smartphone,
   Sparkles,
   Store,
-  Target,
   TrendingUp,
   Users,
   Wallet,
@@ -42,18 +54,21 @@ import { cn } from '@/lib/utils';
 // ── Types ──────────────────────────────────────────────────────────────────────
 
 interface AnalyticsKPIs {
-  total_vouchers: number;
-  success_vouchers: number;
-  pending_vouchers: number;
-  conversion_rate_pct: number;
+  total_orders: number;
+  paid_vouchers: number;
+  redeemed_vouchers: number;
+  active_vouchers: number;
+  redemption_rate_pct: number;
+  home_services_count: number;
   unique_customers: number;
-  success_unique_customers: number;
-  pending_only_customers: number;
+  voucher_unique_customers: number;
+  home_unique_customers: number;
   repeat_customers: number;
   repeat_customer_rate_pct: number;
   avg_frequency_per_customer: number;
   total_revenue_kwd: number;
-  pending_revenue_kwd: number;
+  voucher_revenue_kwd: number;
+  home_service_revenue_kwd: number;
   avg_order_value_kwd: number;
 }
 
@@ -62,24 +77,28 @@ interface ChannelStat {
   label: string;
   short_label: string;
   total: number;
-  success: number;
-  pending: number;
+  vouchers_count: number;
+  redeemed_vouchers_count: number;
+  home_services_count: number;
   unique_customers: number;
   revenue_kwd: number;
-  pending_revenue_kwd: number;
-  conversion_rate_pct: number;
+  voucher_revenue_kwd: number;
+  home_service_revenue_kwd: number;
   share_pct: number;
 }
 
 interface DailyPoint {
   date: string;
-  success_count: number;
-  pending_count: number;
   total_count: number;
   revenue_kwd: number;
   ushweb_count: number;
+  ushweb_revenue_kwd: number;
   ushdesk_count: number;
+  ushdesk_revenue_kwd: number;
   ushspa_count: number;
+  ushspa_revenue_kwd: number;
+  vouchers_count: number;
+  home_services_count: number;
   unique_customers: number;
 }
 
@@ -87,14 +106,16 @@ interface SegmentStat {
   segment: string;
   customers: number;
   revenue_kwd: number;
-  vouchers: number;
+  orders: number;
 }
 
 interface CustomerVoucherDetail {
   voucher_id: string;
   voucher_number: string;
   status: string;
-  voucher_bucket: 'success' | 'pending' | string;
+  is_redeemed: boolean;
+  redeemed_at: string | null;
+  redeemed_booking_id: string | null;
   channel: string;
   site_domain: string | null;
   total_amount: number;
@@ -109,6 +130,22 @@ interface CustomerVoucherDetail {
   created_at: string;
 }
 
+interface CustomerHomeServiceDetail {
+  booking_id: string;
+  booking_number: string;
+  status: string;
+  payment_status: string;
+  channel: string;
+  total_amount: number;
+  currency: string;
+  service_name: string | null;
+  branch_name: string | null;
+  therapist_name: string | null;
+  area: string | null;
+  appointment_date: string | null;
+  created_at: string;
+}
+
 interface CustomerRow {
   sender_key: string;
   sender_id?: string | null;
@@ -117,38 +154,53 @@ interface CustomerRow {
   email: string;
   primary_channel: string;
   channels_used: string[];
-  success_count: number;
-  pending_count: number;
-  total_count: number;
+  vouchers_count: number;
+  redeemed_vouchers_count: number;
+  active_vouchers_count: number;
+  voucher_spent_kwd: number;
+  home_services_count: number;
+  home_service_spent_kwd: number;
+  total_orders: number;
   frequency: number;
   total_spent_kwd: number;
-  pending_amount_kwd: number;
   avg_order_value_kwd: number;
   favorite_service: string | null;
-  first_voucher_at: string;
-  last_voucher_at: string;
+  first_activity_at: string;
+  last_activity_at: string;
   segment: string;
   vouchers?: CustomerVoucherDetail[];
+  home_services?: CustomerHomeServiceDetail[];
 }
 
-interface AbandonedLead {
-  sender_key: string;
-  name: string;
-  phone: string;
-  email: string;
+interface HomeServiceListRow {
+  booking_id: string;
+  booking_number: string;
+  customer_key: string;
+  customer_name: string;
+  customer_phone: string;
+  status: string;
   channel: string;
-  voucher_number: string;
-  pending_count: number;
-  pending_amount_kwd: number;
   service_name: string | null;
-  branch_name: string | null;
-  last_attempt_at: string;
+  therapist_name: string | null;
+  area: string | null;
+  total_amount: number;
+  appointment_date: string | null;
+  created_at: string;
+}
+
+interface HomeServicesSummary {
+  total_bookings: number;
+  unique_customers: number;
+  revenue_kwd: number;
+  avg_order_value_kwd: number;
+  top_services: { name: string; count: number; revenue_kwd: number }[];
+  recent_bookings: HomeServiceListRow[];
 }
 
 interface TopItem {
   name: string;
-  success_count: number;
-  pending_count: number;
+  vouchers_count: number;
+  home_services_count: number;
   revenue_kwd: number;
 }
 
@@ -176,6 +228,7 @@ interface SyncRun {
   completed_at: string | null;
   vouchers_fetched: number;
   vouchers_stored: number;
+  home_services_stored?: number;
   error_message: string | null;
 }
 
@@ -196,7 +249,7 @@ interface CustomerAnalyticsPayload {
   daily_trend: DailyPoint[];
   segments: SegmentStat[];
   customers: CustomerRow[];
-  abandoned_leads: AbandonedLead[];
+  home_services: HomeServicesSummary;
   top_services: TopItem[];
   top_branches: TopItem[];
   delivery_modes: { on_activation: number; scheduled: number };
@@ -209,7 +262,13 @@ interface CustomerAnalyticsPayload {
 }
 
 type DatePreset = '7' | '15' | '30' | 'custom';
-type ViewTab = 'overview' | 'customers' | 'leads' | 'growth';
+type ViewTab = 'overview' | 'customers' | 'home-services' | 'growth';
+
+const CHANNEL_COLORS = {
+  ushweb: '#0ea5e9',  // sky
+  ushdesk: '#f59e0b', // amber
+  ushspa: '#8b5cf6',  // violet
+} as const;
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
@@ -272,12 +331,10 @@ function segmentBadge(seg: string) {
   switch (seg) {
     case 'VIP / Champion':
       return 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30';
-    case 'Repeat Gifter':
+    case 'Repeat Customer':
       return 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30';
-    case 'One-Time Buyer':
-      return 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30';
     default:
-      return 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30';
+      return 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30';
   }
 }
 
@@ -305,7 +362,7 @@ export default function CustomerAnalyticsPage() {
   const [customFrom, setCustomFrom] = useState<string>(isoDaysAgo(30));
   const [customTo, setCustomTo] = useState<string>(todayIso());
   const [channelFilter, setChannelFilter] = useState<string>('all');
-  const [bucketFilter, setBucketFilter] = useState<string>('all');
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [activeTab, setActiveTab] = useState<ViewTab>('overview');
 
   const [data, setData] = useState<CustomerAnalyticsPayload | null>(null);
@@ -315,9 +372,11 @@ export default function CustomerAnalyticsPage() {
   const [syncing, setSyncing] = useState<boolean>(false);
   const [syncBanner, setSyncBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // Customer table controls
+  // Customer table controls & pagination
   const [search, setSearch] = useState<string>('');
   const [segmentFilter, setSegmentFilter] = useState<string>('all');
+  const [customerPage, setCustomerPage] = useState<number>(1);
+  const [customerPageSize, setCustomerPageSize] = useState<number>(25);
   const [copiedPhone, setCopiedPhone] = useState<string | null>(null);
   const [selectedCustomer, setSelectedCustomer] = useState<CustomerRow | null>(null);
 
@@ -351,7 +410,7 @@ export default function CustomerAnalyticsPage() {
         qs.set('days', preset);
       }
       if (channelFilter !== 'all') qs.set('channel', channelFilter);
-      if (bucketFilter !== 'all') qs.set('bucket', bucketFilter);
+      if (categoryFilter !== 'all') qs.set('category', categoryFilter);
 
       const res = await authedFetch(`/uanr/api/v1/analytics/customers/gift-vouchers/?${qs.toString()}`);
       const json = await res.json().catch(() => ({}));
@@ -364,7 +423,7 @@ export default function CustomerAnalyticsPage() {
     } finally {
       setLoading(false);
     }
-  }, [hasViewAccess, preset, customFrom, customTo, channelFilter, bucketFilter]);
+  }, [hasViewAccess, preset, customFrom, customTo, channelFilter, categoryFilter]);
 
   useEffect(() => {
     fetchAnalytics();
@@ -412,21 +471,51 @@ export default function CustomerAnalyticsPage() {
     });
   }, [data?.customers, search, segmentFilter]);
 
+  useEffect(() => {
+    setCustomerPage(1);
+  }, [search, segmentFilter, preset, customFrom, customTo, channelFilter, categoryFilter, customerPageSize]);
+
+  const totalCustomerPages = Math.max(1, Math.ceil(filteredCustomers.length / customerPageSize));
+  const safeCustomerPage = Math.min(customerPage, totalCustomerPages);
+  const paginatedCustomers = useMemo(() => {
+    const start = (safeCustomerPage - 1) * customerPageSize;
+    return filteredCustomers.slice(start, start + customerPageSize);
+  }, [filteredCustomers, safeCustomerPage, customerPageSize]);
+
+  const pageNumbers = useMemo(() => {
+    const pages: (number | 'ellipsis')[] = [];
+    if (totalCustomerPages <= 7) {
+      for (let i = 1; i <= totalCustomerPages; i++) pages.push(i);
+    } else {
+      pages.push(1);
+      if (safeCustomerPage > 3) pages.push('ellipsis');
+      const start = Math.max(2, safeCustomerPage - 1);
+      const end = Math.min(totalCustomerPages - 1, safeCustomerPage + 1);
+      for (let i = start; i <= end; i++) pages.push(i);
+      if (safeCustomerPage < totalCustomerPages - 2) pages.push('ellipsis');
+      pages.push(totalCustomerPages);
+    }
+    return pages;
+  }, [totalCustomerPages, safeCustomerPage]);
+
   const handleExportCustomersCsv = () => {
     if (!filteredCustomers.length) return;
     downloadCsv(
-      `customer-voucher-analytics-${data?.date_from || 'from'}-to-${data?.date_to || 'to'}.csv`,
+      `customer-analytics-${data?.date_from || 'from'}-to-${data?.date_to || 'to'}.csv`,
       [
         'Customer Name',
         'Phone',
         'Email',
         'Segment',
         'Primary Channel',
-        'Success Vouchers',
-        'Pending Vouchers',
-        'Frequency',
+        'Paid Vouchers',
+        'Redeemed Vouchers',
+        'Active Vouchers',
+        'Voucher Spend (KWD)',
+        'Home Services',
+        'Home Service Spend (KWD)',
+        'Total Orders',
         'Total Spent (KWD)',
-        'Pending Amount (KWD)',
         'AOV (KWD)',
         'Favorite Service',
         'First Activity',
@@ -438,47 +527,18 @@ export default function CustomerAnalyticsPage() {
         c.email,
         c.segment,
         c.primary_channel,
-        c.success_count,
-        c.pending_count,
-        c.frequency,
+        c.vouchers_count,
+        c.redeemed_vouchers_count,
+        c.active_vouchers_count,
+        c.voucher_spent_kwd.toFixed(3),
+        c.home_services_count,
+        c.home_service_spent_kwd.toFixed(3),
+        c.total_orders,
         c.total_spent_kwd.toFixed(3),
-        c.pending_amount_kwd.toFixed(3),
         c.avg_order_value_kwd.toFixed(3),
         c.favorite_service || '',
-        formatReportDate(c.first_voucher_at),
-        formatReportDate(c.last_voucher_at),
-      ]),
-    );
-  };
-
-  const handleExportLeadsCsv = () => {
-    const leads = data?.abandoned_leads ?? [];
-    if (!leads.length) return;
-    downloadCsv(
-      `pending-voucher-leads-${data?.date_from || 'from'}-to-${data?.date_to || 'to'}.csv`,
-      [
-        'Customer Name',
-        'Phone',
-        'Email',
-        'Channel',
-        'Latest Voucher #',
-        'Pending Count',
-        'Amount at Risk (KWD)',
-        'Service',
-        'Branch',
-        'Last Attempt',
-      ],
-      leads.map((l) => [
-        l.name,
-        l.phone,
-        l.email,
-        l.channel,
-        l.voucher_number,
-        l.pending_count,
-        l.pending_amount_kwd.toFixed(3),
-        l.service_name || '',
-        l.branch_name || '',
-        formatReportDateTime(l.last_attempt_at),
+        formatReportDate(c.first_activity_at),
+        formatReportDate(c.last_activity_at),
       ]),
     );
   };
@@ -511,20 +571,19 @@ export default function CustomerAnalyticsPage() {
 
   const kpis = data?.kpis;
   const ushweb = data?.channels.find((c) => c.channel === 'ushweb');
-  const maxDailyTotal = Math.max(1, ...(data?.daily_trend ?? []).map((d) => d.total_count));
   const maxHourCount = Math.max(1, ...(data?.peak_hours ?? []).map((h) => h.count));
+  const totalHourVolume = (data?.peak_hours ?? []).reduce((acc, h) => acc + h.count, 0);
 
   return (
     <DashboardShell>
       {/* Header Row */}
       <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
         <PageHeader
-          title="Customer Gift Voucher Analytics"
-          subtitle="Site buyers (ushspa.co & ushwellness.com), multi-channel conversion, purchase frequency, and marketing recovery insights"
+          title="Customer Analytics"
+          subtitle="Paid gift vouchers (with redemption tracking) and paid home services across ushspa.co, ushwellness.com, USH Desk, and USH Spa App"
         />
 
         <div className="flex flex-wrap items-center gap-2.5">
-          {/* Last Sync & Nightly Schedule Pill */}
           <div className="flex items-center gap-2 rounded-xl border border-border/60 bg-card px-3 py-2 text-xs text-muted-foreground shadow-xs">
             <Clock className="h-3.5 w-3.5 text-primary" />
             <span>
@@ -547,9 +606,7 @@ export default function CustomerAnalyticsPage() {
               type="button"
               onClick={handleManualSync}
               disabled={syncing}
-              className={cn(
-                'inline-flex items-center gap-2 rounded-xl bg-primary px-4 py-2 text-xs font-bold text-primary-foreground shadow-sm transition hover:opacity-90 cursor-pointer disabled:opacity-60',
-              )}
+              className="inline-flex items-center gap-2 rounded-xl bg-primary px-4 py-2 text-xs font-bold text-primary-foreground shadow-sm transition hover:opacity-90 cursor-pointer disabled:opacity-60"
             >
               <RefreshCw className={cn('h-3.5 w-3.5', syncing && 'animate-spin')} />
               <span>{syncing ? 'Syncing Latest Data…' : 'Sync Now'}</span>
@@ -635,8 +692,18 @@ export default function CustomerAnalyticsPage() {
           )}
         </div>
 
-        {/* Channel & Status Filters */}
+        {/* Channel & Type Filters */}
         <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={categoryFilter}
+            onChange={(e) => setCategoryFilter(e.target.value)}
+            className="rounded-xl border border-border bg-background px-3 py-1.5 text-xs font-semibold text-foreground"
+          >
+            <option value="all">Paid Vouchers &amp; Home Services</option>
+            <option value="gift_voucher">Paid Gift Vouchers Only</option>
+            <option value="home_service">Home Services Only</option>
+          </select>
+
           <select
             value={channelFilter}
             onChange={(e) => setChannelFilter(e.target.value)}
@@ -646,16 +713,6 @@ export default function CustomerAnalyticsPage() {
             <option value="ushweb">USH Web (ushspa.co / ushwellness.com)</option>
             <option value="ushdesk">USH Desk (In-Branch)</option>
             <option value="ushspa">USH Spa (Mobile App)</option>
-          </select>
-
-          <select
-            value={bucketFilter}
-            onChange={(e) => setBucketFilter(e.target.value)}
-            className="rounded-xl border border-border bg-background px-3 py-1.5 text-xs font-semibold text-foreground"
-          >
-            <option value="all">Success &amp; Pending Vouchers</option>
-            <option value="success">Success Only (Paid)</option>
-            <option value="pending">Pending Only (Abandoned)</option>
           </select>
         </div>
       </div>
@@ -676,69 +733,47 @@ export default function CustomerAnalyticsPage() {
         </div>
       )}
 
-      {/* Empty Sync Prompt */}
-      {!loading && !error && data && data.last_sync === null && (
-        <div className="mt-5 flex flex-col items-center justify-between gap-4 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-5 sm:flex-row">
-          <div className="flex items-start gap-3">
-            <Sparkles className="mt-0.5 h-5 w-5 text-amber-600 shrink-0" />
-            <div>
-              <p className="text-sm font-bold text-foreground">No analytics snapshot synced yet</p>
-              <p className="text-xs text-muted-foreground">
-                The nightly job runs automatically at {data.schedule.time_label} ({data.schedule.timezone}). Click{' '}
-                <strong>Sync Now</strong> to pull the latest gift voucher data into ushanr immediately.
-              </p>
-            </div>
-          </div>
-          {hasSyncAccess && (
-            <button
-              type="button"
-              onClick={handleManualSync}
-              disabled={syncing}
-              className="rounded-xl bg-amber-600 px-4 py-2 text-xs font-bold text-white hover:bg-amber-700 cursor-pointer shrink-0"
-            >
-              {syncing ? 'Syncing…' : 'Run Initial Sync'}
-            </button>
-          )}
-        </div>
-      )}
-
-      {/* KPI Strip */}
+      {/* KPI Strip (Paid Only) */}
       <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
         <KpiCard
           title="Unique Customers"
           value={loading ? '—' : String(kpis?.unique_customers ?? 0)}
           sub={
             kpis
-              ? `${kpis.success_unique_customers} paid · ${kpis.pending_only_customers} pending-only`
+              ? `${kpis.voucher_unique_customers} voucher · ${kpis.home_unique_customers} home service`
               : ''
           }
           icon={Users}
           accent="text-primary bg-primary/10"
         />
         <KpiCard
-          title="Gift Vouchers"
-          value={loading ? '—' : String(kpis?.total_vouchers ?? 0)}
-          sub={
-            kpis
-              ? `${kpis.success_vouchers} success · ${kpis.pending_vouchers} pending (${kpis.conversion_rate_pct}% conv.)`
-              : ''
-          }
-          icon={Gift}
+          title="Total Paid Revenue"
+          value={loading ? '—' : fmtKwd(kpis?.total_revenue_kwd ?? 0)}
+          sub={kpis ? `${kpis.total_orders} paid orders · AOV ${fmtKwd(kpis.avg_order_value_kwd)}` : ''}
+          icon={Wallet}
           accent="text-emerald-600 bg-emerald-500/10"
         />
         <KpiCard
-          title="Total Spent (Success)"
-          value={loading ? '—' : fmtKwd(kpis?.total_revenue_kwd ?? 0)}
-          sub={kpis ? `Avg Order Value: ${fmtKwd(kpis.avg_order_value_kwd)}` : ''}
-          icon={Wallet}
+          title="Paid Gift Vouchers"
+          value={loading ? '—' : String(kpis?.paid_vouchers ?? 0)}
+          sub={
+            kpis
+              ? `${kpis.redeemed_vouchers} redeemed (${kpis.redemption_rate_pct}%) · ${fmtKwd(kpis.voucher_revenue_kwd)}`
+              : ''
+          }
+          icon={Gift}
           accent="text-sky-600 bg-sky-500/10"
         />
         <KpiCard
-          title="Pending Revenue at Risk"
-          value={loading ? '—' : fmtKwd(kpis?.pending_revenue_kwd ?? 0)}
-          sub={kpis ? `${kpis.pending_only_customers} recoverable leads` : ''}
-          icon={AlertTriangle}
-          accent="text-rose-600 bg-rose-500/10"
+          title="Home Services"
+          value={loading ? '—' : String(kpis?.home_services_count ?? 0)}
+          sub={
+            kpis
+              ? `${kpis.home_unique_customers} clients · ${fmtKwd(kpis.home_service_revenue_kwd)}`
+              : ''
+          }
+          icon={Home}
+          accent="text-teal-600 bg-teal-500/10"
         />
         <KpiCard
           title="Customer Frequency"
@@ -756,7 +791,7 @@ export default function CustomerAnalyticsPage() {
           value={loading ? '—' : String(ushweb?.unique_customers ?? 0)}
           sub={
             ushweb
-              ? `${ushweb.total} vouchers (${ushweb.share_pct}% share) · ${fmtKwd(ushweb.revenue_kwd)}`
+              ? `${ushweb.total} paid (${ushweb.share_pct}% share) · ${fmtKwd(ushweb.revenue_kwd)}`
               : 'ushspa.co / ushwellness.com'
           }
           icon={Globe}
@@ -775,9 +810,9 @@ export default function CustomerAnalyticsPage() {
               Icon: Users,
             },
             {
-              id: 'leads',
-              label: `Pending Lead Recovery (${data?.abandoned_leads.length ?? 0})`,
-              Icon: Target,
+              id: 'home-services',
+              label: `Home Services (${data?.home_services?.total_bookings ?? 0})`,
+              Icon: Home,
             },
             {
               id: 'growth',
@@ -814,7 +849,7 @@ export default function CustomerAnalyticsPage() {
                   Channel Breakdown — ushspa.co / ushwellness.com vs USH Desk vs USH Spa App
                 </h3>
                 <p className="text-xs text-muted-foreground">
-                  Comparing paid vs pending gift vouchers, unique buyers, revenue, and checkout conversion by channel
+                  Paid gift vouchers (with redemptions) and paid home services by sales channel
                 </p>
               </div>
               {data && (
@@ -828,6 +863,12 @@ export default function CustomerAnalyticsPage() {
               {(data?.channels ?? []).map((ch) => {
                 const badge = channelBadge(ch.channel);
                 const Icon = badge.Icon;
+                const barColor =
+                  ch.channel === 'ushweb'
+                    ? 'bg-sky-500'
+                    : ch.channel === 'ushdesk'
+                    ? 'bg-amber-500'
+                    : 'bg-violet-500';
                 return (
                   <div
                     key={ch.channel}
@@ -854,33 +895,37 @@ export default function CustomerAnalyticsPage() {
                         <p className="text-lg font-extrabold text-foreground">{ch.unique_customers}</p>
                       </div>
                       <div>
-                        <p className="text-[11px] text-muted-foreground">Conversion Rate</p>
-                        <p className="text-lg font-extrabold text-emerald-600 dark:text-emerald-400">
-                          {ch.conversion_rate_pct}%
+                        <p className="text-[11px] text-muted-foreground">Paid Revenue</p>
+                        <p className="text-sm font-extrabold text-emerald-600 dark:text-emerald-400">
+                          {fmtKwd(ch.revenue_kwd)}
                         </p>
                       </div>
                       <div>
-                        <p className="text-[11px] text-muted-foreground">Paid Revenue</p>
-                        <p className="text-sm font-bold text-foreground">{fmtKwd(ch.revenue_kwd)}</p>
+                        <p className="text-[11px] text-muted-foreground">Gift Vouchers</p>
+                        <p className="text-xs font-bold text-foreground">
+                          {ch.vouchers_count}{' '}
+                          <span className="font-normal text-muted-foreground">
+                            ({ch.redeemed_vouchers_count} used)
+                          </span>
+                        </p>
                       </div>
                       <div>
-                        <p className="text-[11px] text-muted-foreground">Pending / At Risk</p>
-                        <p className="text-sm font-bold text-rose-600 dark:text-rose-400">
-                          {fmtKwd(ch.pending_revenue_kwd)}
+                        <p className="text-[11px] text-muted-foreground">Home Services</p>
+                        <p className="text-xs font-bold text-foreground">
+                          {ch.home_services_count}{' '}
+                          <span className="font-normal text-muted-foreground">
+                            ({fmtKwd(ch.home_service_revenue_kwd)})
+                          </span>
                         </p>
                       </div>
                     </div>
 
-                    {/* Visual conversion bar */}
+                    {/* Channel share progress bar */}
                     <div className="mt-3">
-                      <div className="mb-1 flex justify-between text-[11px] text-muted-foreground">
-                        <span>{ch.success} Success</span>
-                        <span>{ch.pending} Pending</span>
-                      </div>
-                      <div className="h-2 w-full overflow-hidden rounded-full bg-rose-500/20">
+                      <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
                         <div
-                          className="h-full rounded-full bg-emerald-500 transition-all"
-                          style={{ width: `${Math.min(100, ch.conversion_rate_pct)}%` }}
+                          className={cn('h-full rounded-full transition-all', barColor)}
+                          style={{ width: `${Math.min(100, ch.share_pct)}%` }}
                         />
                       </div>
                     </div>
@@ -890,60 +935,90 @@ export default function CustomerAnalyticsPage() {
             </div>
           </div>
 
-          {/* Daily Trend + Peak Hours */}
+          {/* Daily Trend (Stacked by Channel: USH Web / USH Desk / USH Spa) + Peak Hours */}
           <div className="grid grid-cols-1 gap-5 xl:grid-cols-3">
-            {/* Daily Trend */}
             <div className="xl:col-span-2 rounded-2xl border border-border/60 bg-card p-5 shadow-xs">
-              <div className="mb-4 flex items-center justify-between">
+              <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                 <div>
-                  <h3 className="text-sm font-bold text-foreground">Daily Gift Voucher Volume</h3>
+                  <h3 className="text-sm font-bold text-foreground">
+                    Daily Paid Volume by Channel
+                  </h3>
                   <p className="text-xs text-muted-foreground">
-                    Green = Success (Paid) · Rose = Pending (Incomplete checkout)
+                    Hover any bar for per-channel counts, paid revenue, vouchers vs home services, and unique buyers
                   </p>
                 </div>
-                <div className="flex items-center gap-3 text-[11px] font-semibold">
+                <div className="flex flex-wrap items-center gap-3 text-[11px] font-semibold">
                   <span className="flex items-center gap-1.5">
-                    <span className="h-2.5 w-2.5 rounded-sm bg-emerald-500" /> Success
+                    <span className="h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: CHANNEL_COLORS.ushweb }} /> USH Web
                   </span>
                   <span className="flex items-center gap-1.5">
-                    <span className="h-2.5 w-2.5 rounded-sm bg-rose-400" /> Pending
+                    <span className="h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: CHANNEL_COLORS.ushdesk }} /> USH Desk
+                  </span>
+                  <span className="flex items-center gap-1.5">
+                    <span className="h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: CHANNEL_COLORS.ushspa }} /> USH Spa App
                   </span>
                 </div>
               </div>
 
-              <div className="flex h-52 items-end gap-1 overflow-x-auto pb-2 pt-4">
-                {(data?.daily_trend ?? []).map((d) => {
-                  const succH = Math.round((d.success_count / maxDailyTotal) * 160);
-                  const pendH = Math.round((d.pending_count / maxDailyTotal) * 160);
-                  return (
-                    <div
-                      key={d.date}
-                      className="group relative flex min-w-[16px] flex-1 flex-col items-center justify-end"
-                      title={`${formatReportDate(d.date)} • ${d.success_count} success (${fmtKwd(d.revenue_kwd)}) • ${d.pending_count} pending • ${d.unique_customers} customers`}
+              <div className="h-64 w-full">
+                {(data?.daily_trend ?? []).length > 0 ? (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart
+                      data={(data?.daily_trend ?? []).map((d) => ({
+                        ...d,
+                        shortDate: `${d.date.slice(5, 7)}/${d.date.slice(8, 10)}`,
+                      }))}
+                      margin={{ top: 8, right: 12, left: -12, bottom: 0 }}
                     >
-                      <div className="flex w-full max-w-[22px] flex-col justify-end overflow-hidden rounded-t-md">
-                        {pendH > 0 && (
-                          <div
-                            className="w-full bg-rose-400/80 transition group-hover:bg-rose-500"
-                            style={{ height: `${Math.max(3, pendH)}px` }}
-                          />
-                        )}
-                        {succH > 0 && (
-                          <div
-                            className="w-full bg-emerald-500 transition group-hover:bg-emerald-600"
-                            style={{ height: `${Math.max(3, succH)}px` }}
-                          />
-                        )}
-                        {succH === 0 && pendH === 0 && (
-                          <div className="h-[2px] w-full bg-border/60" />
-                        )}
-                      </div>
-                      <span className="mt-1.5 text-[9px] text-muted-foreground">
-                        {d.date.slice(8, 10)}
-                      </span>
-                    </div>
-                  );
-                })}
+                      <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="rgba(148,163,184,0.2)" />
+                      <XAxis
+                        dataKey="shortDate"
+                        tick={{ fontSize: 10, fill: 'currentColor' }}
+                        className="text-muted-foreground"
+                        tickLine={false}
+                        axisLine={false}
+                        minTickGap={16}
+                      />
+                      <YAxis
+                        allowDecimals={false}
+                        tick={{ fontSize: 10, fill: 'currentColor' }}
+                        className="text-muted-foreground"
+                        tickLine={false}
+                        axisLine={false}
+                      />
+                      <Tooltip
+                        content={<DailyChannelBarTooltip />}
+                        cursor={{ fill: 'rgba(148,163,184,0.12)' }}
+                      />
+                      <Bar
+                        dataKey="ushweb_count"
+                        name="USH Web"
+                        stackId="channels"
+                        fill={CHANNEL_COLORS.ushweb}
+                        maxBarSize={28}
+                      />
+                      <Bar
+                        dataKey="ushdesk_count"
+                        name="USH Desk"
+                        stackId="channels"
+                        fill={CHANNEL_COLORS.ushdesk}
+                        maxBarSize={28}
+                      />
+                      <Bar
+                        dataKey="ushspa_count"
+                        name="USH Spa App"
+                        stackId="channels"
+                        fill={CHANNEL_COLORS.ushspa}
+                        radius={[4, 4, 0, 0]}
+                        maxBarSize={28}
+                      />
+                    </BarChart>
+                  </ResponsiveContainer>
+                ) : (
+                  <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
+                    No paid orders in selected period.
+                  </div>
+                )}
               </div>
             </div>
 
@@ -954,36 +1029,53 @@ export default function CustomerAnalyticsPage() {
                 <p className="mb-3 text-xs text-muted-foreground">
                   Optimal hours for Instagram / Snapchat / WhatsApp ads
                 </p>
-                <div className="flex h-28 items-end gap-0.5">
-                  {(data?.peak_hours ?? []).map((h) => {
-                    const barH = Math.round((h.count / maxHourCount) * 88);
-                    return (
-                      <div
-                        key={h.hour}
-                        className="flex flex-1 flex-col items-center justify-end"
-                        title={`${h.label} Kuwait — ${h.count} vouchers`}
-                      >
-                        <div
-                          className={cn(
-                            'w-full rounded-t-sm transition',
-                            h.count === maxHourCount && h.count > 0
-                              ? 'bg-primary'
-                              : 'bg-primary/35 hover:bg-primary/70',
-                          )}
-                          style={{ height: `${Math.max(2, barH)}px` }}
-                        />
-                        {h.hour % 6 === 0 && (
-                          <span className="mt-1 text-[9px] text-muted-foreground">{h.hour}h</span>
-                        )}
-                      </div>
-                    );
-                  })}
+                <div className="h-40 w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart
+                      data={data?.peak_hours ?? []}
+                      margin={{ top: 4, right: 4, left: -24, bottom: 0 }}
+                    >
+                      <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="rgba(148,163,184,0.18)" />
+                      <XAxis
+                        dataKey="hour"
+                        tickFormatter={(h) => (Number(h) % 6 === 0 ? `${h}h` : '')}
+                        tick={{ fontSize: 10, fill: 'currentColor' }}
+                        className="text-muted-foreground"
+                        tickLine={false}
+                        axisLine={false}
+                        interval={0}
+                      />
+                      <YAxis
+                        allowDecimals={false}
+                        tick={{ fontSize: 10, fill: 'currentColor' }}
+                        className="text-muted-foreground"
+                        tickLine={false}
+                        axisLine={false}
+                      />
+                      <Tooltip
+                        content={<PeakHourBarTooltip maxCount={maxHourCount} totalCount={totalHourVolume} />}
+                        cursor={{ fill: 'rgba(148,163,184,0.12)' }}
+                      />
+                      <Bar dataKey="count" radius={[4, 4, 0, 0]} maxBarSize={14}>
+                        {(data?.peak_hours ?? []).map((h) => (
+                          <Cell
+                            key={h.hour}
+                            fill={
+                              h.count === maxHourCount && h.count > 0
+                                ? '#881337'
+                                : 'rgba(136, 19, 55, 0.42)'
+                            }
+                          />
+                        ))}
+                      </Bar>
+                    </BarChart>
+                  </ResponsiveContainer>
                 </div>
               </div>
 
               <div className="grid grid-cols-2 gap-3 rounded-2xl border border-border/60 bg-card p-4 shadow-xs">
                 <div>
-                  <p className="text-[11px] font-semibold text-muted-foreground">Delivery Mode (Paid)</p>
+                  <p className="text-[11px] font-semibold text-muted-foreground">Voucher Delivery</p>
                   <p className="mt-1 text-xs text-foreground">
                     Instant: <strong>{data?.delivery_modes.on_activation ?? 0}</strong>
                   </p>
@@ -992,7 +1084,7 @@ export default function CustomerAnalyticsPage() {
                   </p>
                 </div>
                 <div>
-                  <p className="text-[11px] font-semibold text-muted-foreground">Gift Format (Paid)</p>
+                  <p className="text-[11px] font-semibold text-muted-foreground">Voucher Format</p>
                   <p className="mt-1 text-xs text-foreground">
                     Digital: <strong>{data?.gift_categories.digital ?? 0}</strong>
                   </p>
@@ -1006,13 +1098,13 @@ export default function CustomerAnalyticsPage() {
 
           {/* Top Services & Top Branches */}
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-            <TopTableCard title="Top Gifted Services" items={data?.top_services ?? []} />
-            <TopTableCard title="Top Branches by Gift Voucher Sales" items={data?.top_branches ?? []} />
+            <TopTableCard title="Top Services (Vouchers & Home Services)" items={data?.top_services ?? []} />
+            <TopTableCard title="Top Branches by Paid Revenue" items={data?.top_branches ?? []} />
           </div>
         </div>
       )}
 
-      {/* ── TAB 2: CUSTOMERS LEADERBOARD ───────────────────────────────────────── */}
+      {/* ── TAB 2: CUSTOMERS LEADERBOARD (PAGINATED) ───────────────────────────── */}
       {activeTab === 'customers' && (
         <div className="mt-5 rounded-2xl border border-border/60 bg-card p-5 shadow-xs">
           <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -1035,9 +1127,8 @@ export default function CustomerAnalyticsPage() {
               >
                 <option value="all">All Segments</option>
                 <option value="VIP / Champion">VIP / Champion</option>
-                <option value="Repeat Gifter">Repeat Gifter</option>
+                <option value="Repeat Customer">Repeat Customer</option>
                 <option value="One-Time Buyer">One-Time Buyer</option>
-                <option value="Pending Lead">Pending Lead</option>
               </select>
 
               <button
@@ -1059,18 +1150,18 @@ export default function CustomerAnalyticsPage() {
                   <th className="py-3 pr-3">Customer</th>
                   <th className="px-3 py-3">Segment</th>
                   <th className="px-3 py-3">Channel</th>
-                  <th className="px-3 py-3 text-right">Success</th>
-                  <th className="px-3 py-3 text-right">Pending</th>
+                  <th className="px-3 py-3 text-right">Paid Vouchers</th>
+                  <th className="px-3 py-3 text-right">Redeemed (Used)</th>
+                  <th className="px-3 py-3 text-right">Home Services</th>
                   <th className="px-3 py-3 text-right">Frequency</th>
                   <th className="px-3 py-3 text-right">Total Spent</th>
-                  <th className="px-3 py-3 text-right">AOV</th>
                   <th className="px-3 py-3">Favorite Service</th>
                   <th className="px-3 py-3 text-right">Last Activity</th>
                   <th className="pl-3 py-3 text-right">Details</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border/40">
-                {filteredCustomers.map((c) => {
+                {paginatedCustomers.map((c) => {
                   const badge = channelBadge(c.primary_channel);
                   const ChIcon = badge.Icon;
                   return (
@@ -1107,24 +1198,33 @@ export default function CustomerAnalyticsPage() {
                           {badge.label}
                         </span>
                       </td>
-                      <td className="px-3 py-3 text-right font-bold text-emerald-600 dark:text-emerald-400">
-                        {c.success_count}
+                      <td className="px-3 py-3 text-right font-bold text-foreground">
+                        {c.vouchers_count}
                       </td>
-                      <td className="px-3 py-3 text-right font-semibold text-rose-600 dark:text-rose-400">
-                        {c.pending_count}
+                      <td className="px-3 py-3 text-right">
+                        <span
+                          className={cn(
+                            'inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-bold',
+                            c.redeemed_vouchers_count > 0
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-muted text-muted-foreground',
+                          )}
+                        >
+                          {c.redeemed_vouchers_count} / {c.vouchers_count}
+                        </span>
+                      </td>
+                      <td className="px-3 py-3 text-right font-bold text-teal-600 dark:text-teal-400">
+                        {c.home_services_count}
                       </td>
                       <td className="px-3 py-3 text-right font-bold text-foreground">{c.frequency}x</td>
                       <td className="px-3 py-3 text-right font-extrabold text-foreground">
                         {fmtKwd(c.total_spent_kwd)}
                       </td>
-                      <td className="px-3 py-3 text-right text-muted-foreground">
-                        {fmtKwd(c.avg_order_value_kwd)}
-                      </td>
-                      <td className="max-w-[200px] truncate px-3 py-3 text-muted-foreground">
+                      <td className="max-w-[180px] truncate px-3 py-3 text-muted-foreground">
                         {c.favorite_service || '—'}
                       </td>
                       <td className="px-3 py-3 text-right text-muted-foreground">
-                        {formatReportDate(c.last_voucher_at)}
+                        {formatReportDate(c.last_activity_at)}
                       </td>
                       <td className="pl-3 py-3 text-right">
                         <button
@@ -1142,130 +1242,202 @@ export default function CustomerAnalyticsPage() {
                     </tr>
                   );
                 })}
-                {!filteredCustomers.length && (
+                {!paginatedCustomers.length && (
                   <tr>
                     <td colSpan={11} className="py-10 text-center text-muted-foreground">
-                      No customers found for the selected filters.
+                      No paid customers found for the selected filters.
                     </td>
                   </tr>
                 )}
               </tbody>
             </table>
           </div>
+
+          {/* Pagination Footer */}
+          {filteredCustomers.length > 0 && (
+            <div className="mt-4 flex flex-col gap-3 border-t border-border/60 pt-4 sm:flex-row sm:items-center sm:justify-between text-xs">
+              <div className="flex flex-wrap items-center gap-3 text-muted-foreground">
+                <span>
+                  Showing{' '}
+                  <strong className="text-foreground">
+                    {(safeCustomerPage - 1) * customerPageSize + 1}
+                  </strong>
+                  –
+                  <strong className="text-foreground">
+                    {Math.min(safeCustomerPage * customerPageSize, filteredCustomers.length)}
+                  </strong>{' '}
+                  of <strong className="text-foreground">{filteredCustomers.length}</strong> customers
+                </span>
+
+                <label className="inline-flex items-center gap-1.5">
+                  <span>Rows:</span>
+                  <select
+                    value={customerPageSize}
+                    onChange={(e) => setCustomerPageSize(Number(e.target.value))}
+                    className="rounded-lg border border-border bg-background px-2 py-1 text-xs font-semibold text-foreground"
+                  >
+                    <option value={15}>15</option>
+                    <option value={25}>25</option>
+                    <option value={50}>50</option>
+                    <option value={100}>100</option>
+                  </select>
+                </label>
+              </div>
+
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setCustomerPage((p) => Math.max(1, p - 1))}
+                  disabled={safeCustomerPage <= 1}
+                  className="inline-flex items-center gap-1 rounded-lg border border-border bg-background px-2.5 py-1.5 font-semibold text-foreground hover:bg-muted disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                  Prev
+                </button>
+
+                {pageNumbers.map((pg, idx) =>
+                  pg === 'ellipsis' ? (
+                    <span key={`e-${idx}`} className="px-2 text-muted-foreground">
+                      …
+                    </span>
+                  ) : (
+                    <button
+                      key={pg}
+                      type="button"
+                      onClick={() => setCustomerPage(pg)}
+                      className={cn(
+                        'min-w-[30px] rounded-lg px-2.5 py-1.5 font-bold transition cursor-pointer',
+                        pg === safeCustomerPage
+                          ? 'bg-primary text-primary-foreground shadow-xs'
+                          : 'border border-border bg-background text-foreground hover:bg-muted',
+                      )}
+                    >
+                      {pg}
+                    </button>
+                  ),
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setCustomerPage((p) => Math.min(totalCustomerPages, p + 1))}
+                  disabled={safeCustomerPage >= totalCustomerPages}
+                  className="inline-flex items-center gap-1 rounded-lg border border-border bg-background px-2.5 py-1.5 font-semibold text-foreground hover:bg-muted disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                >
+                  Next
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
-      {/* ── TAB 3: PENDING LEAD RECOVERY ───────────────────────────────────────── */}
-      {activeTab === 'leads' && (
-        <div className="mt-5 rounded-2xl border border-border/60 bg-card p-5 shadow-xs">
-          <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div>
-              <h3 className="text-sm font-bold text-foreground">
-                Pending / Abandoned Checkout Recovery Queue
-              </h3>
-              <p className="text-xs text-muted-foreground">
-                Customers who initiated a gift voucher (on ushspa.co / ushwellness.com, app, or desk) without completing payment
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={handleExportLeadsCsv}
-              disabled={!(data?.abandoned_leads.length)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-border bg-background px-3.5 py-2 text-xs font-bold text-foreground hover:bg-muted/60 cursor-pointer disabled:opacity-50"
-            >
-              <Download className="h-3.5 w-3.5" />
-              Export Leads CSV
-            </button>
+      {/* ── TAB 3: HOME SERVICES ───────────────────────────────────────────────── */}
+      {activeTab === 'home-services' && (
+        <div className="mt-5 space-y-5">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            <KpiCard
+              title="Paid Home Services"
+              value={String(data?.home_services?.total_bookings ?? 0)}
+              sub="Completed & paid home bookings"
+              icon={Home}
+              accent="text-teal-600 bg-teal-500/10"
+            />
+            <KpiCard
+              title="Unique Home Clients"
+              value={String(data?.home_services?.unique_customers ?? 0)}
+              sub="Distinct customers booked"
+              icon={Users}
+              accent="text-primary bg-primary/10"
+            />
+            <KpiCard
+              title="Home Service Revenue"
+              value={fmtKwd(data?.home_services?.revenue_kwd ?? 0)}
+              sub="Total paid revenue"
+              icon={Wallet}
+              accent="text-emerald-600 bg-emerald-500/10"
+            />
+            <KpiCard
+              title="Home Service AOV"
+              value={fmtKwd(data?.home_services?.avg_order_value_kwd ?? 0)}
+              sub="Average spend per booking"
+              icon={TrendingUp}
+              accent="text-sky-600 bg-sky-500/10"
+            />
           </div>
 
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-border/60 text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
-                  <th className="py-3 pr-3">Lead</th>
-                  <th className="px-3 py-3">Channel</th>
-                  <th className="px-3 py-3">Voucher #</th>
-                  <th className="px-3 py-3">Service</th>
-                  <th className="px-3 py-3 text-right">Attempts</th>
-                  <th className="px-3 py-3 text-right">Amount at Risk</th>
-                  <th className="px-3 py-3">Last Attempt</th>
-                  <th className="pl-3 py-3 text-right">Quick Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border/40">
-                {(data?.abandoned_leads ?? []).map((lead) => {
-                  const badge = channelBadge(lead.channel);
-                  const waDigits = lead.phone.replace(/\D/g, '');
-                  return (
-                    <tr
-                      key={lead.sender_key}
-                      onClick={() => openCustomerByKey(lead.sender_key)}
-                      className="hover:bg-muted/40 transition cursor-pointer"
-                    >
-                      <td className="py-3 pr-3">
-                        <p className="font-bold text-foreground hover:text-primary transition">{lead.name}</p>
-                        <p className="text-[11px] text-muted-foreground">{lead.phone || lead.email || '—'}</p>
-                      </td>
-                      <td className="px-3 py-3">
-                        <span
-                          className={cn(
-                            'inline-flex items-center rounded-lg border px-2 py-0.5 text-[10px] font-bold',
-                            badge.cls,
-                          )}
-                        >
-                          {badge.label}
-                        </span>
-                      </td>
-                      <td className="px-3 py-3 font-mono text-[11px] text-muted-foreground">
-                        {lead.voucher_number}
-                      </td>
-                      <td className="max-w-[200px] truncate px-3 py-3 text-muted-foreground">
-                        {lead.service_name || '—'}
-                      </td>
-                      <td className="px-3 py-3 text-right font-bold text-foreground">{lead.pending_count}</td>
-                      <td className="px-3 py-3 text-right font-extrabold text-rose-600 dark:text-rose-400">
-                        {fmtKwd(lead.pending_amount_kwd)}
-                      </td>
-                      <td className="px-3 py-3 text-muted-foreground">
-                        {formatReportDateTime(lead.last_attempt_at)}
-                      </td>
-                      <td className="pl-3 py-3 text-right" onClick={(e) => e.stopPropagation()}>
-                        <div className="inline-flex items-center gap-1.5">
-                          {lead.phone && (
-                            <button
-                              type="button"
-                              onClick={() => handleCopyPhone(lead.phone)}
-                              className="inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-[11px] font-semibold hover:bg-muted cursor-pointer"
-                            >
-                              <Copy className="h-3 w-3" />
-                              {copiedPhone === lead.phone ? 'Copied' : 'Copy'}
-                            </button>
-                          )}
-                          {waDigits && (
-                            <a
-                              href={`https://wa.me/${waDigits}`}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-emerald-700"
-                            >
-                              <MessageCircle className="h-3 w-3" />
-                              WhatsApp
-                            </a>
-                          )}
-                        </div>
+          <div className="rounded-2xl border border-border/60 bg-card p-5 shadow-xs">
+            <h3 className="mb-3 text-sm font-bold text-foreground">
+              Paid Home Service Bookings ({data?.home_services?.recent_bookings.length ?? 0})
+            </h3>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-border/60 text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                    <th className="py-3 pr-3">Booking #</th>
+                    <th className="px-3 py-3">Customer</th>
+                    <th className="px-3 py-3">Channel</th>
+                    <th className="px-3 py-3">Service</th>
+                    <th className="px-3 py-3">Therapist</th>
+                    <th className="px-3 py-3">Status</th>
+                    <th className="px-3 py-3 text-right">Amount</th>
+                    <th className="pl-3 py-3 text-right">Appointment</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border/40">
+                  {(data?.home_services?.recent_bookings ?? []).map((hb) => {
+                    const badge = channelBadge(hb.channel);
+                    return (
+                      <tr
+                        key={hb.booking_id}
+                        onClick={() => openCustomerByKey(hb.customer_key)}
+                        className="hover:bg-muted/40 transition cursor-pointer"
+                      >
+                        <td className="py-3 pr-3 font-mono text-[11px] font-bold text-primary whitespace-nowrap">
+                          {hb.booking_number || hb.booking_id.slice(0, 8)}
+                        </td>
+                        <td className="px-3 py-3">
+                          <p className="font-bold text-foreground">{hb.customer_name}</p>
+                          <p className="text-[11px] text-muted-foreground">{hb.customer_phone || '—'}</p>
+                        </td>
+                        <td className="px-3 py-3">
+                          <span
+                            className={cn(
+                              'inline-flex items-center rounded-lg border px-2 py-0.5 text-[10px] font-bold',
+                              badge.cls,
+                            )}
+                          >
+                            {badge.label}
+                          </span>
+                        </td>
+                        <td className="max-w-[200px] truncate px-3 py-3 font-medium text-foreground">
+                          {hb.service_name || 'Home Service'}
+                        </td>
+                        <td className="px-3 py-3 text-muted-foreground">{hb.therapist_name || '—'}</td>
+                        <td className="px-3 py-3">
+                          <span className="inline-flex rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-bold capitalize text-emerald-700 dark:text-emerald-300">
+                            {hb.status.replace(/_/g, ' ')}
+                          </span>
+                        </td>
+                        <td className="px-3 py-3 text-right font-extrabold text-foreground whitespace-nowrap">
+                          {fmtKwd(hb.total_amount)}
+                        </td>
+                        <td className="pl-3 py-3 text-right text-muted-foreground whitespace-nowrap">
+                          {formatReportDateTime(hb.appointment_date || hb.created_at)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {!(data?.home_services?.recent_bookings.length) && (
+                    <tr>
+                      <td colSpan={8} className="py-10 text-center text-muted-foreground">
+                        No paid home service bookings in this date range.
                       </td>
                     </tr>
-                  );
-                })}
-                {!(data?.abandoned_leads.length) && (
-                  <tr>
-                    <td colSpan={8} className="py-10 text-center text-muted-foreground">
-                      Great news — no unrecovered pending leads in this date range.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       )}
@@ -1273,8 +1445,7 @@ export default function CustomerAnalyticsPage() {
       {/* ── TAB 4: MARKETING & SALES GROWTH PLAN ───────────────────────────────── */}
       {activeTab === 'growth' && (
         <div className="mt-5 space-y-5">
-          {/* Customer Segments */}
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             {(data?.segments ?? []).map((seg) => (
               <div
                 key={seg.segment}
@@ -1291,7 +1462,7 @@ export default function CustomerAnalyticsPage() {
                     {seg.segment}
                   </span>
                   <span className="text-xs font-semibold text-muted-foreground">
-                    {seg.vouchers} vouchers
+                    {seg.orders} paid orders
                   </span>
                 </div>
                 <p className="mt-3 text-2xl font-extrabold text-foreground">{seg.customers}</p>
@@ -1302,7 +1473,6 @@ export default function CustomerAnalyticsPage() {
             ))}
           </div>
 
-          {/* Data-Driven Recommendations */}
           <div className="rounded-2xl border border-border/60 bg-card p-5 shadow-xs">
             <div className="mb-4 flex items-center gap-2">
               <Sparkles className="h-5 w-5 text-primary" />
@@ -1311,7 +1481,7 @@ export default function CustomerAnalyticsPage() {
                   Live Marketing &amp; Sales Action Plan
                 </h3>
                 <p className="text-xs text-muted-foreground">
-                  Auto-generated opportunities based on your selected date range
+                  Data-driven opportunities from your paid gift voucher &amp; home service performance
                 </p>
               </div>
             </div>
@@ -1350,45 +1520,44 @@ export default function CustomerAnalyticsPage() {
             </div>
           </div>
 
-          {/* Strategic Marketing Roadmap for Sales & Marketing Team */}
           <div className="rounded-2xl border border-border/60 bg-card p-5 shadow-xs">
             <h3 className="text-sm font-bold text-foreground">
               Recommended Marketing &amp; Sales Analytics Roadmap (Next Phases)
             </h3>
             <p className="mb-4 text-xs text-muted-foreground">
-              High-ROI growth capabilities you can unlock next using this analytics foundation
+              High-ROI growth initiatives built on paid customer behavior
             </p>
             <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
               {[
                 {
-                  title: '1. Automated 2-Hour Cart Recovery',
-                  desc: 'Trigger an automated WhatsApp reminder template 2 hours after a pending gift voucher on ushspa.co / ushwellness.com with a 1-tap KNET/Apple Pay link.',
-                  impact: '+15–25% Web Conversion',
+                  title: '1. Unredeemed Voucher Expiry Nudges',
+                  desc: 'Alert recipients 14 days before their 60-day paid voucher expires to drive bookings, branch utilization, and add-on/extra-minute upsells.',
+                  impact: '+20% Add-on Upsell',
                 },
                 {
-                  title: '2. Recipient-to-Customer Conversion',
-                  desc: 'Track how many gift voucher recipients return within 90 days to book a paid appointment or buy a voucher themselves — measuring true viral ROI.',
+                  title: '2. Home Service → Gift Voucher Cross-Sell',
+                  desc: 'Promote Home Service Gift Vouchers to your top paid home service clients after completed visits.',
+                  impact: 'Higher LTV & Referrals',
+                },
+                {
+                  title: '3. Recipient-to-Customer Conversion',
+                  desc: 'Track how many redeemed gift voucher recipients return within 90 days to book a paid spa or home service.',
                   impact: 'Viral Acquisition KPI',
                 },
                 {
-                  title: '3. UTM & Campaign Attribution',
-                  desc: 'Capture UTM source/campaign (Instagram, Snapchat, Google, Influencers) on ushspa.co & ushwellness.com checkout to measure exact ROAS per campaign.',
+                  title: '4. UTM & Campaign Attribution',
+                  desc: 'Capture UTM source/campaign (Instagram, Snapchat, Google, Influencers) on ushspa.co & ushwellness.com checkout to measure exact ROAS.',
                   impact: 'Exact Ad ROAS',
                 },
                 {
-                  title: '4. Occasion & Holiday Cohort Reminders',
-                  desc: 'Remind past gift buyers 7 days before the same date next year (birthdays, Mother’s Day, Eid, anniversaries) with pre-filled scheduled delivery.',
+                  title: '5. Occasion & Holiday Cohort Reminders',
+                  desc: 'Remind past gift buyers 7 days before the same date next year (birthdays, Mother’s Day, Eid, anniversaries) with scheduled delivery.',
                   impact: '+30% Repeat Gifting',
                 },
                 {
-                  title: '5. VIP Gifter Tier & Corporate Packages',
-                  desc: 'Target VIP / Champion buyers (3+ vouchers or 100+ KWD) with corporate bulk gift bundles and exclusive concierge perks.',
-                  impact: 'Higher AOV & LTV',
-                },
-                {
-                  title: '6. Unredeemed Voucher Expiry Nudges',
-                  desc: 'Alert recipients 14 days before their 60-day voucher expires to drive bookings, increase branch utilization, and upsell add-ons/extra minutes.',
-                  impact: '+20% Add-on Upsell',
+                  title: '6. VIP Tier & Corporate Bulk Packages',
+                  desc: 'Target VIP / Champion buyers (3+ paid orders or 100+ KWD) with corporate gift bundles and concierge priority booking.',
+                  impact: 'Higher AOV & Retention',
                 },
               ].map((plan) => (
                 <div
@@ -1409,6 +1578,7 @@ export default function CustomerAnalyticsPage() {
           </div>
         </div>
       )}
+
       {/* ── Customer Detail Popup Modal ────────────────────────────────────────── */}
       {selectedCustomer && (
         <CustomerDetailModal
@@ -1426,6 +1596,121 @@ export default function CustomerAnalyticsPage() {
 }
 
 // ── Subcomponents ──────────────────────────────────────────────────────────────
+
+function DailyChannelBarTooltip({
+  active,
+  payload,
+}: {
+  active?: boolean;
+  payload?: Array<{ payload?: DailyPoint }>;
+}) {
+  if (!active || !payload || payload.length === 0) return null;
+  const row = payload[0]?.payload;
+  if (!row) return null;
+
+  const weekday = (() => {
+    const d = new Date(`${row.date}T12:00:00`);
+    return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString('en-US', { weekday: 'long' });
+  })();
+
+  return (
+    <div className="rounded-2xl border border-border/80 bg-card/95 backdrop-blur-md p-3.5 shadow-xl text-xs min-w-[250px]">
+      <div className="flex items-center justify-between gap-3 pb-2 mb-2 border-b border-border/50">
+        <div>
+          <p className="font-bold text-foreground text-sm">{formatReportDate(row.date)}</p>
+          <p className="text-[11px] text-muted-foreground">{weekday || 'Daily Paid Summary'}</p>
+        </div>
+        <span className="font-mono font-extrabold text-primary text-sm">
+          {fmtKwd(row.revenue_kwd)}
+        </span>
+      </div>
+
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between gap-4">
+          <span className="flex items-center gap-1.5 text-muted-foreground">
+            <span className="h-2.5 w-2.5 rounded-full shrink-0" style={{ backgroundColor: CHANNEL_COLORS.ushweb }} />
+            USH Web
+          </span>
+          <span className="font-mono font-semibold text-foreground">
+            {fmtKwd(row.ushweb_revenue_kwd)} ({row.ushweb_count})
+          </span>
+        </div>
+
+        <div className="flex items-center justify-between gap-4">
+          <span className="flex items-center gap-1.5 text-muted-foreground">
+            <span className="h-2.5 w-2.5 rounded-full shrink-0" style={{ backgroundColor: CHANNEL_COLORS.ushdesk }} />
+            USH Desk
+          </span>
+          <span className="font-mono font-semibold text-foreground">
+            {fmtKwd(row.ushdesk_revenue_kwd)} ({row.ushdesk_count})
+          </span>
+        </div>
+
+        <div className="flex items-center justify-between gap-4">
+          <span className="flex items-center gap-1.5 text-muted-foreground">
+            <span className="h-2.5 w-2.5 rounded-full shrink-0" style={{ backgroundColor: CHANNEL_COLORS.ushspa }} />
+            USH Spa App
+          </span>
+          <span className="font-mono font-semibold text-foreground">
+            {fmtKwd(row.ushspa_revenue_kwd)} ({row.ushspa_count})
+          </span>
+        </div>
+      </div>
+
+      <div className="mt-2.5 pt-2 border-t border-border/50 grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+        <span>Total Paid: <strong className="text-foreground">{row.total_count}</strong></span>
+        <span>Unique Buyers: <strong className="text-foreground">{row.unique_customers}</strong></span>
+        <span>Gift Vouchers: <strong className="text-foreground">{row.vouchers_count}</strong></span>
+        <span>Home Services: <strong className="text-teal-600 dark:text-teal-400">{row.home_services_count}</strong></span>
+      </div>
+    </div>
+  );
+}
+
+function PeakHourBarTooltip({
+  active,
+  payload,
+  maxCount,
+  totalCount,
+}: {
+  active?: boolean;
+  payload?: Array<{ payload?: PeakHour }>;
+  maxCount: number;
+  totalCount: number;
+}) {
+  if (!active || !payload || payload.length === 0) return null;
+  const row = payload[0]?.payload;
+  if (!row) return null;
+
+  const sharePct = totalCount > 0 ? ((row.count / totalCount) * 100).toFixed(1) : '0.0';
+  const isPeak = row.count === maxCount && row.count > 0;
+
+  return (
+    <div className="rounded-2xl border border-border/80 bg-card/95 backdrop-blur-md p-3 shadow-xl text-xs min-w-[200px]">
+      <div className="flex items-center justify-between gap-3 pb-1.5 mb-1.5 border-b border-border/50">
+        <div>
+          <p className="font-bold text-foreground text-sm">
+            {row.label} – {String(row.hour).padStart(2, '0')}:59
+          </p>
+          <p className="text-[11px] text-muted-foreground">Kuwait Time (UTC+3)</p>
+        </div>
+        {isPeak && (
+          <span className="rounded-full bg-primary/15 px-2 py-0.5 text-[10px] font-bold text-primary">
+            Peak
+          </span>
+        )}
+      </div>
+      <div className="flex items-center justify-between gap-4 text-[11px]">
+        <span className="text-muted-foreground">Paid Orders</span>
+        <span className="font-mono font-bold text-foreground">{row.count}</span>
+      </div>
+      <div className="mt-1 flex items-center justify-between gap-4 text-[11px]">
+        <span className="text-muted-foreground">Share of Period</span>
+        <span className="font-mono font-bold text-primary">{sharePct}%</span>
+      </div>
+    </div>
+  );
+}
 
 function CustomerDetailModal({
   customer,
@@ -1449,6 +1734,7 @@ function CustomerDetailModal({
       .join('') || 'C';
   const waDigits = customer.phone.replace(/\D/g, '');
   const vouchers = customer.vouchers ?? [];
+  const homeServices = customer.home_services ?? [];
 
   return (
     <div
@@ -1504,7 +1790,6 @@ function CustomerDetailModal({
               </div>
             </div>
 
-            {/* Quick Contact Actions */}
             <div className="flex flex-wrap items-center gap-2">
               {customer.phone && (
                 <button
@@ -1541,39 +1826,42 @@ function CustomerDetailModal({
             </div>
 
             <div className="rounded-2xl border border-border/70 bg-card/80 p-3">
-              <p className="text-[10px] font-bold uppercase text-muted-foreground">Pending / At Risk</p>
-              <p className="mt-1 text-base font-extrabold text-rose-600 dark:text-rose-400">
-                {fmtKwd(customer.pending_amount_kwd)}
+              <p className="text-[10px] font-bold uppercase text-muted-foreground">Paid Vouchers &amp; Used</p>
+              <p className="mt-1 text-base font-extrabold text-foreground">
+                {customer.vouchers_count} paid ({customer.redeemed_vouchers_count} used)
               </p>
               <p className="text-[10px] text-muted-foreground">
-                {customer.pending_count} pending voucher{customer.pending_count === 1 ? '' : 's'}
+                Spend: {fmtKwd(customer.voucher_spent_kwd)}
               </p>
             </div>
 
             <div className="rounded-2xl border border-border/70 bg-card/80 p-3">
-              <p className="text-[10px] font-bold uppercase text-muted-foreground">Voucher Activity</p>
-              <p className="mt-1 text-base font-extrabold text-foreground">
-                {customer.total_count} total ({customer.frequency}x)
+              <p className="text-[10px] font-bold uppercase text-muted-foreground">Home Services</p>
+              <p className="mt-1 text-base font-extrabold text-teal-600 dark:text-teal-400">
+                {customer.home_services_count} booking{customer.home_services_count === 1 ? '' : 's'}
               </p>
               <p className="text-[10px] text-muted-foreground">
-                {customer.success_count} success · {customer.pending_count} pending
+                Spend: {fmtKwd(customer.home_service_spent_kwd)}
               </p>
             </div>
 
             <div className="rounded-2xl border border-border/70 bg-card/80 p-3">
               <p className="text-[10px] font-bold uppercase text-muted-foreground">Favorite Service</p>
-              <p className="mt-1 truncate text-xs font-extrabold text-foreground" title={customer.favorite_service || '—'}>
+              <p
+                className="mt-1 truncate text-xs font-extrabold text-foreground"
+                title={customer.favorite_service || '—'}
+              >
                 {customer.favorite_service || '—'}
               </p>
               <p className="mt-0.5 text-[10px] text-muted-foreground">
-                {formatReportDate(customer.first_voucher_at)} → {formatReportDate(customer.last_voucher_at)}
+                {formatReportDate(customer.first_activity_at)} → {formatReportDate(customer.last_activity_at)}
               </p>
             </div>
           </div>
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-5">
+        <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-6">
           {/* Channels Used */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
@@ -1604,10 +1892,12 @@ function CustomerDetailModal({
             )}
           </div>
 
-          {/* Gift Voucher History Table */}
+          {/* Paid Gift Vouchers (with Redemption info) */}
           <div>
             <h4 className="mb-3 flex items-center justify-between text-xs font-bold uppercase tracking-wider text-muted-foreground">
-              <span>Gift Voucher History ({vouchers.length})</span>
+              <span>
+                Paid Gift Vouchers ({vouchers.length}) · {customer.redeemed_vouchers_count} Redeemed (Used)
+              </span>
             </h4>
 
             {vouchers.length > 0 ? (
@@ -1616,19 +1906,17 @@ function CustomerDetailModal({
                   <thead className="border-b border-border/60 bg-muted/40 text-[10px] font-bold uppercase text-muted-foreground">
                     <tr>
                       <th className="p-3">Voucher #</th>
-                      <th className="p-3">Status</th>
+                      <th className="p-3">Status / Redemption</th>
                       <th className="p-3">Channel</th>
                       <th className="p-3">Service / Branch</th>
                       <th className="p-3">Recipient</th>
-                      <th className="p-3">Delivery</th>
                       <th className="p-3 text-right">Amount</th>
-                      <th className="p-3 text-right">Date</th>
+                      <th className="p-3 text-right">Purchased</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border/50">
                     {vouchers.map((v) => {
                       const b = channelBadge(v.channel);
-                      const isSuccess = v.voucher_bucket === 'success';
                       return (
                         <tr key={v.voucher_id} className="hover:bg-muted/20 transition">
                           <td className="p-3 font-mono text-[11px] font-bold text-primary whitespace-nowrap">
@@ -1638,13 +1926,18 @@ function CustomerDetailModal({
                             <span
                               className={cn(
                                 'inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-bold capitalize',
-                                isSuccess
-                                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                                  : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300',
+                                v.is_redeemed
+                                  ? 'border-emerald-500/30 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                  : 'border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300',
                               )}
                             >
-                              {v.status.replace(/_/g, ' ')}
+                              {v.is_redeemed ? 'Redeemed (Used)' : v.status.replace(/_/g, ' ')}
                             </span>
+                            {v.is_redeemed && v.redeemed_at && (
+                              <p className="mt-0.5 text-[10px] text-muted-foreground">
+                                Used: {formatReportDateTime(v.redeemed_at)}
+                              </p>
+                            )}
                           </td>
                           <td className="p-3 whitespace-nowrap">
                             <span
@@ -1670,11 +1963,6 @@ function CustomerDetailModal({
                               <p className="text-[10px] text-muted-foreground">{v.recipient_phone}</p>
                             )}
                           </td>
-                          <td className="p-3 whitespace-nowrap">
-                            <span className="text-[11px] capitalize text-muted-foreground">
-                              {v.delivery_mode === 'scheduled' ? 'Scheduled' : 'Instant'} · {v.gift_category}
-                            </span>
-                          </td>
                           <td className="p-3 text-right font-bold text-foreground whitespace-nowrap">
                             {fmtKwd(v.total_amount)}
                           </td>
@@ -1688,8 +1976,74 @@ function CustomerDetailModal({
                 </table>
               </div>
             ) : (
-              <div className="rounded-2xl border border-dashed border-border p-8 text-center text-xs text-muted-foreground">
-                No voucher details available in this range. Click <strong>Sync Now</strong> to refresh data.
+              <div className="rounded-2xl border border-dashed border-border p-6 text-center text-xs text-muted-foreground">
+                No paid gift vouchers in this period.
+              </div>
+            )}
+          </div>
+
+          {/* Paid Home Services */}
+          <div>
+            <h4 className="mb-3 text-xs font-bold uppercase tracking-wider text-muted-foreground">
+              Paid Home Services ({homeServices.length})
+            </h4>
+
+            {homeServices.length > 0 ? (
+              <div className="overflow-x-auto rounded-2xl border border-border/60">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-border/60 bg-muted/40 text-[10px] font-bold uppercase text-muted-foreground">
+                    <tr>
+                      <th className="p-3">Booking #</th>
+                      <th className="p-3">Status</th>
+                      <th className="p-3">Channel</th>
+                      <th className="p-3">Service</th>
+                      <th className="p-3">Therapist</th>
+                      <th className="p-3 text-right">Amount</th>
+                      <th className="p-3 text-right">Appointment</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border/50">
+                    {homeServices.map((hs) => {
+                      const b = channelBadge(hs.channel);
+                      return (
+                        <tr key={hs.booking_id} className="hover:bg-muted/20 transition">
+                          <td className="p-3 font-mono text-[11px] font-bold text-primary whitespace-nowrap">
+                            {hs.booking_number || hs.booking_id.slice(0, 8)}
+                          </td>
+                          <td className="p-3 whitespace-nowrap">
+                            <span className="inline-flex rounded-full border border-teal-500/30 bg-teal-500/10 px-2 py-0.5 text-[10px] font-bold capitalize text-teal-700 dark:text-teal-300">
+                              {hs.status.replace(/_/g, ' ')}
+                            </span>
+                          </td>
+                          <td className="p-3 whitespace-nowrap">
+                            <span
+                              className={cn(
+                                'inline-flex items-center rounded-lg border px-2 py-0.5 text-[10px] font-bold',
+                                b.cls,
+                              )}
+                            >
+                              {b.label}
+                            </span>
+                          </td>
+                          <td className="max-w-[180px] truncate p-3 font-semibold text-foreground">
+                            {hs.service_name || 'Home Service'}
+                          </td>
+                          <td className="p-3 text-muted-foreground">{hs.therapist_name || '—'}</td>
+                          <td className="p-3 text-right font-bold text-foreground whitespace-nowrap">
+                            {fmtKwd(hs.total_amount)}
+                          </td>
+                          <td className="p-3 text-right text-muted-foreground whitespace-nowrap">
+                            {formatReportDateTime(hs.appointment_date || hs.created_at)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="rounded-2xl border border-dashed border-border p-6 text-center text-xs text-muted-foreground">
+                No paid home service bookings in this period.
               </div>
             )}
           </div>
@@ -1735,8 +2089,8 @@ function TopTableCard({ title, items }: { title: string; items: TopItem[] }) {
           <thead>
             <tr className="border-b border-border/60 text-[11px] font-bold uppercase text-muted-foreground">
               <th className="py-2 pr-2">Name</th>
-              <th className="px-2 py-2 text-right">Success</th>
-              <th className="px-2 py-2 text-right">Pending</th>
+              <th className="px-2 py-2 text-right">Vouchers</th>
+              <th className="px-2 py-2 text-right">Home Svc</th>
               <th className="pl-2 py-2 text-right">Paid Revenue</th>
             </tr>
           </thead>
@@ -1746,11 +2100,11 @@ function TopTableCard({ title, items }: { title: string; items: TopItem[] }) {
                 <td className="max-w-[240px] truncate py-2.5 pr-2 font-semibold text-foreground">
                   {it.name}
                 </td>
-                <td className="px-2 py-2.5 text-right font-bold text-emerald-600 dark:text-emerald-400">
-                  {it.success_count}
+                <td className="px-2 py-2.5 text-right font-bold text-sky-600 dark:text-sky-400">
+                  {it.vouchers_count}
                 </td>
-                <td className="px-2 py-2.5 text-right text-rose-600 dark:text-rose-400">
-                  {it.pending_count}
+                <td className="px-2 py-2.5 text-right font-bold text-teal-600 dark:text-teal-400">
+                  {it.home_services_count}
                 </td>
                 <td className="pl-2 py-2.5 text-right font-bold text-foreground">
                   {fmtKwd(it.revenue_kwd)}
