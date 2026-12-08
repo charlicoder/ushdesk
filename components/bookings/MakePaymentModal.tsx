@@ -228,6 +228,47 @@ export function MakePaymentModal({
     };
   }, [isOpen, effectiveTargetId, resolvedTargetType]);
 
+  // Poll payment link status every 5s while an open hosted payment link is shown,
+  // so webhook settlement automatically updates the UI and triggers parent refresh.
+  const paidNotifiedLinkIdRef = React.useRef<string | null>(null);
+  useEffect(() => {
+    if (!isOpen || step !== 2 || !effectiveTargetId || !paymentLink) return;
+    const currentStatus = String(paymentLink.status || '').toLowerCase();
+    if (!OPEN_LINK_STATUSES.includes(currentStatus)) return;
+    const linkId = paymentLink.id || paymentLink.payment_id || '';
+    let cancelled = false;
+    const checkStatus = () => {
+      paymentLinksApi
+        .list(resolvedTargetType, effectiveTargetId)
+        .then((links) => {
+          if (cancelled || !Array.isArray(links)) return;
+          const match = (linkId ? links.find((l) => (l.id || l.payment_id) === linkId) : null) || links[0];
+          if (!match) return;
+          const nextStatus = String(match.status || '').toLowerCase();
+          if (nextStatus === 'paid' || nextStatus === 'success') {
+            setPaymentLink(match);
+            const notifyKey = match.id || match.payment_id || effectiveTargetId;
+            if (paidNotifiedLinkIdRef.current !== notifyKey) {
+              paidNotifiedLinkIdRef.current = notifyKey;
+              onPaymentSuccess?.(match);
+              onSuccess?.();
+            }
+          } else if (nextStatus !== currentStatus) {
+            setPaymentLink(match);
+          }
+        })
+        .catch(() => undefined);
+    };
+    const timer = window.setInterval(checkStatus, 4000);
+    const onFocus = () => checkStatus();
+    window.addEventListener('focus', onFocus);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [isOpen, step, effectiveTargetId, resolvedTargetType, paymentLink, onPaymentSuccess, onSuccess]);
+
   if (!isOpen) return null;
 
   const handleContinueExistingLink = () => {

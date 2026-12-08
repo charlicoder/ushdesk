@@ -1062,7 +1062,7 @@ function ServiceSessionBlock({
       ? parseFloat(String(gifted.price))
       : null;
   const servicePrice =
-    !voucher?.__package && voucherServicePriceNum !== null
+    voucherServicePriceNum !== null && voucherServicePriceNum > 0
       ? voucherServicePriceNum
       : isHome
       ? (homePriceOfService(service) ?? (parseFloat(String(service?.base_price ?? '0')) || 0))
@@ -3085,6 +3085,52 @@ export function RedeemVoucherModal({
   const discountAmount = allowDiscount ? Math.max(0, parseFloat(discount) || 0) : 0;
   const netPayablePrice = Math.max(0, totalBookingPrice - discountAmount);
 
+  // IFRS 15 proportional value allocation for package vouchers (supports partial & full redemption)
+  const priorSettledAmount = useMemo(
+    () =>
+      (Array.isArray(voucherProp?.redemptions) ? voucherProp.redemptions : []).reduce(
+        (sum: number, r: AnyRecord) => sum + (parseFloat(String(r?.settled_amount ?? 0)) || 0),
+        0
+      ),
+    [voucherProp?.redemptions]
+  );
+  const remainingVoucherBalance = useMemo(
+    () => Math.max(0, parseFloat((voucherAmount - priorSettledAmount).toFixed(3))),
+    [voucherAmount, priorSettledAmount]
+  );
+  const totalPackageCatalogValue = useMemo(() => {
+    if (!pkgInfo) return 0;
+    const svcsSum = pkgInfo.components.reduce((s, c) => s + (parseFloat(String(c.base_price ?? 0)) || 0), 0);
+    const addonsSum = pkgInfo.addons.reduce((s, a) => s + (parseFloat(String(a.price ?? 0)) || 0), 0);
+    return svcsSum + addonsSum;
+  }, [pkgInfo]);
+
+  const redeemedBookingTotal = useMemo(() => {
+    if (!isPackageVoucher) {
+      return sessions.length > 0
+        ? sessions.reduce((sum, s) => sum + (s.discountedSessionPrice ?? s.sessionPrice), 0)
+        : netPayablePrice;
+    }
+    if (sessions.length === 0) return 0;
+    // On final redemption (all remaining services scheduled), settle exact remaining voucher balance
+    // to prevent any 0.001 KWD rounding drift.
+    if (unassignedCount === 0) {
+      return remainingVoucherBalance > 0 ? remainingVoucherBalance : voucherAmount;
+    }
+    const ratio = totalPackageCatalogValue > 0 ? voucherAmount / totalPackageCatalogValue : 1;
+    const allocated = parseFloat((netPayablePrice * ratio).toFixed(3));
+    if (allocated <= 0) return remainingVoucherBalance;
+    return remainingVoucherBalance > 0 ? Math.min(allocated, remainingVoucherBalance) : allocated;
+  }, [
+    isPackageVoucher,
+    sessions,
+    netPayablePrice,
+    unassignedCount,
+    remainingVoucherBalance,
+    voucherAmount,
+    totalPackageCatalogValue,
+  ]);
+
   // Date formatted strings
   const parsedDateObj = useMemo(() => new Date(selectedDate + 'T00:00:00'), [selectedDate]);
   const dayName = useMemo(() => parsedDateObj.toLocaleDateString('en-US', { weekday: 'short', timeZone: KUWAIT_TZ }), [parsedDateObj]);
@@ -3168,12 +3214,6 @@ export function RedeemVoucherModal({
     const sessions = sessionList ?? baseSessions;
     if (sessions.length === 0) {
       setSubmitError('Please add at least one session.');
-      return;
-    }
-    if (isPackageVoucher && unassignedCount > 0) {
-      setSubmitError(
-        `Partial redemption is not allowed for packaged services. Please add another session to schedule all ${giftedList.length} package services: ${unassignedServices.map((s) => s.name).join(', ')}.`
-      );
       return;
     }
     if (!selectedBranchId || !selectedDate) {
@@ -3278,7 +3318,12 @@ export function RedeemVoucherModal({
     let redeemedVoucherDiscount = 0;
     if (rawVoucherDiscount > 0) {
       if (isPackageVoucher) {
-        redeemedVoucherDiscount = rawVoucherDiscount;
+        redeemedVoucherDiscount =
+          unassignedCount === 0
+            ? rawVoucherDiscount
+            : voucherAmount > 0
+            ? parseFloat((rawVoucherDiscount * (redeemedBookingTotal / voucherAmount)).toFixed(3))
+            : 0;
       } else {
         const rawVoucherSvcs: AnyRecord[] = Array.isArray(voucherProp?.services) ? voucherProp.services : [];
         const rawVoucherAddons: AnyRecord[] = Array.isArray(voucherProp?.addons) ? voucherProp.addons : [];
@@ -3390,10 +3435,7 @@ export function RedeemVoucherModal({
       payment_gateway: 'gift_voucher',
       payment_provider: 'gift_voucher',
       payment_through: resolvedPaymentThrough,
-      payment_id: resolvedPaymentId,
-      payment_number: resolvedPaymentNumber,
-      invoice_number: resolvedInvoiceNumber,
-      total_price: fmt(isPackageVoucher ? (unassignedCount === 0 ? voucherAmount : (netPayablePrice || voucherAmount)) : netPayablePrice),
+      total_price: fmt(isPackageVoucher ? redeemedBookingTotal : netPayablePrice),
       discount: redeemedVoucherDiscount > 0 ? fmt(redeemedVoucherDiscount) : '0.000',
       discount_requested_by: redeemedDiscountRequestedBy,
       currency,
@@ -3495,7 +3537,25 @@ export function RedeemVoucherModal({
       const voucherUpdatePayload = {
         redemption: {
           booking_number: newBooking?.booking_number || newBooking?.booking_no,
-          ...(pkgInfo?.id ? { package_id: pkgInfo.id } : {}),
+          ...(pkgInfo?.id
+            ? {
+                package_id: pkgInfo.id,
+                package_service_ids: pkgInfo.components.map((c) => c.id),
+                package_services: pkgInfo.components.map((c) => ({
+                  id: c.id,
+                  name: c.name,
+                  duration_minutes: c.duration_minutes,
+                  base_price: c.base_price,
+                })),
+                package_addons: pkgInfo.addons.map((a) => ({
+                  id: a.id,
+                  name: a.name,
+                  price: a.price,
+                  duration_minutes: a.duration_minutes,
+                })),
+              }
+            : {}),
+          settled_amount: fmt(isPackageVoucher ? redeemedBookingTotal : netPayablePrice),
           is_full_redemption: unassignedCount === 0,
           services: sessions.flatMap((x) => x.redemptionServices ?? []),
         },
@@ -3820,22 +3880,21 @@ export function RedeemVoucherModal({
                         {unassignedCount === 0 ? (
                           <div className="flex items-center gap-2 rounded-xl bg-emerald-500/10 border border-emerald-500/30 px-3 py-2 text-xs text-emerald-800 dark:text-emerald-200">
                             <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
-                            <span>All {giftedList.length} package services scheduled ({assignedCount}/{giftedList.length}). Ready to redeem.</span>
+                            <span>All {giftedList.length} remaining package service{giftedList.length === 1 ? '' : 's'} scheduled ({assignedCount}/{giftedList.length}). Ready for full settlement ({fmt(redeemedBookingTotal)} {currency}).</span>
+                          </div>
+                        ) : sessions.length > 0 ? (
+                          <div className="flex items-center gap-2 rounded-xl bg-indigo-500/10 border border-indigo-500/30 px-3 py-2 text-xs text-indigo-800 dark:text-indigo-200">
+                            <Sparkles className="h-4 w-4 text-indigo-600 shrink-0" />
+                            <span>
+                              Partial redemption ({assignedCount}/{giftedList.length} scheduled · <strong className="font-bold">{fmt(redeemedBookingTotal)} {currency}</strong> will be settled from this voucher; remaining service{unassignedServices.length > 1 ? 's' : ''} stay redeemable on the voucher).
+                            </span>
                           </div>
                         ) : (
-                          <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 space-y-1.5">
-                            <div className="flex items-center gap-2 text-xs font-bold text-amber-900 dark:text-amber-200">
-                              <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                              <span>All Package Services Required ({assignedCount}/{giftedList.length} scheduled)</span>
-                            </div>
-                            <p className="text-[11px] leading-relaxed text-amber-800/90 dark:text-amber-300/90 pl-6">
-                              Packaged services cannot be redeemed partially. All included services must be scheduled together in this booking.
-                              {sessions.length > 0 && unassignedServices.length > 0 && (
-                                <>
-                                  {' '}Please click <strong className="font-extrabold">&quot;Add Session&quot;</strong> below to schedule the remaining service{unassignedServices.length > 1 ? 's' : ''}: <span className="font-bold underline">{unassignedServices.map((s) => s.name).join(', ')}</span>.
-                                </>
-                              )}
-                            </p>
+                          <div className="flex items-center gap-2 rounded-xl bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                            <Sparkles className="h-4 w-4 text-amber-600 shrink-0" />
+                            <span>
+                              Select one or more package services to redeem now (remaining services stay on the voucher for future bookings). Remaining balance: <strong className="font-bold">{fmt(remainingVoucherBalance)} {currency}</strong>.
+                            </span>
                           </div>
                         )}
                       </div>
@@ -3936,39 +3995,25 @@ export function RedeemVoucherModal({
                     </div>
                   )}
 
-                  {/* Warning message for package voucher when not all services are scheduled */}
+                  {/* Info banner for partial redemption when remaining services stay on the voucher */}
                   {isPackageVoucher && sessions.length > 0 && unassignedCount > 0 && (
-                    <div className="rounded-2xl border-2 border-amber-500/50 bg-gradient-to-r from-amber-500/15 via-amber-500/10 to-amber-500/5 p-4 shadow-sm space-y-3">
-                      <div className="flex items-start gap-3">
-                        <div className="grid h-9 w-9 place-items-center rounded-xl bg-amber-500/20 text-amber-700 dark:text-amber-300 shrink-0 mt-0.5">
-                          <AlertTriangle className="h-5 w-5" />
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <h4 className="text-xs font-black uppercase tracking-wider text-amber-900 dark:text-amber-200">
-                            Package Redemption Incomplete ({assignedCount}/{giftedList.length} services scheduled)
-                          </h4>
-                          <p className="text-xs text-amber-900/95 dark:text-amber-200/95 mt-1 font-medium">
-                            Packaged services cannot be redeemed partially. All <strong className="font-extrabold">{giftedList.length} package services</strong> must be included in this booking before you can confirm redemption.
-                          </p>
-                          <div className="mt-2 text-xs text-amber-900 dark:text-amber-200 bg-amber-500/15 border border-amber-500/30 rounded-xl px-3 py-2">
-                            <span className="font-semibold">Remaining service{unassignedServices.length > 1 ? 's' : ''} to schedule:</span>{' '}
-                            <strong className="font-extrabold">{unassignedServices.map((s) => s.name).join(', ')}</strong>
-                          </div>
-                          <p className="text-[11px] text-amber-800/90 dark:text-amber-300/90 mt-1.5">
-                            Please add another session to include the remaining service{unassignedServices.length > 1 ? 's' : ''}.
-                          </p>
-                        </div>
+                    <div className="rounded-2xl border border-indigo-500/30 bg-indigo-500/5 p-3.5 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-indigo-900 dark:text-indigo-200">
+                          Partial Package Redemption ({assignedCount}/{giftedList.length} scheduled · {fmt(redeemedBookingTotal)} {currency})
+                        </p>
+                        <p className="text-[11px] text-indigo-800/80 dark:text-indigo-300/80 mt-0.5">
+                          Remaining on voucher for later booking: <strong className="font-semibold">{unassignedServices.map((s) => s.name).join(', ')}</strong>
+                        </p>
                       </div>
-                      <div className="flex items-center justify-end pt-1">
-                        <button
-                          type="button"
-                          onClick={() => setShowAddSessionModal(true)}
-                          className="inline-flex items-center gap-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white px-4 py-2 text-xs font-extrabold shadow-sm transition cursor-pointer"
-                        >
-                          <Plus className="h-4 w-4" />
-                          <span>Add Session for Remaining Service{unassignedServices.length > 1 ? 's' : ''}</span>
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowAddSessionModal(true)}
+                        className="inline-flex items-center gap-1.5 shrink-0 rounded-xl border border-indigo-500/40 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-800 dark:text-indigo-200 px-3 py-1.5 text-xs font-bold transition cursor-pointer"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        <span>Add More</span>
+                      </button>
                     </div>
                   )}
                 </div>
@@ -4002,16 +4047,12 @@ export function RedeemVoucherModal({
             <div className="flex items-center gap-4">
               <div className="text-right">
                 <span className="text-[10px] uppercase font-bold text-muted-foreground tracking-wider block">
-                  {isPackageVoucher ? 'Package Total Price' : `Total (${sessions.length} session${sessions.length > 1 ? 's' : ''})`}
+                  {isPackageVoucher
+                    ? (unassignedCount > 0 ? `Partial Settlement (${sessions.length} session${sessions.length > 1 ? 's' : ''})` : 'Package Settlement Total')
+                    : `Total (${sessions.length} session${sessions.length > 1 ? 's' : ''})`}
                 </span>
                 <span className="text-sm font-extrabold text-foreground">
-                  {isPackageVoucher
-                    ? `${fmt(voucherAmount)} KWD`
-                    : `${fmt(
-                        sessions.length > 0
-                          ? sessions.reduce((sum, s) => sum + (s.discountedSessionPrice ?? s.sessionPrice), 0)
-                          : netPayablePrice
-                      )} KWD`}
+                  {`${fmt(redeemedBookingTotal)} ${currency}`}
                 </span>
                 <span className="text-xs text-muted-foreground ml-1.5">({totalBookingDuration} min)</span>
               </div>
@@ -4020,7 +4061,7 @@ export function RedeemVoucherModal({
                 <div className="flex flex-col items-end gap-1">
                   <button
                     type="button"
-                    disabled={submitting || sessions.length === 0 || (isPackageVoucher && unassignedCount > 0)}
+                    disabled={submitting || sessions.length === 0}
                     onClick={() => handleConfirmRedeem()}
                     className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-6 py-2.5 text-xs font-bold text-white shadow-md hover:bg-emerald-700 transition disabled:opacity-50 cursor-pointer"
                   >
@@ -4032,15 +4073,10 @@ export function RedeemVoucherModal({
                     ) : (
                       <>
                         <CheckCircle2 className="h-4 w-4" />
-                        <span>Confirm Booking & Redeem</span>
+                        <span>{unassignedCount > 0 ? 'Confirm Partial Redeem' : 'Confirm Booking & Redeem'}</span>
                       </>
                     )}
                   </button>
-                  {isPackageVoucher && unassignedCount > 0 && sessions.length > 0 && (
-                    <span className="text-[10px] font-bold text-amber-600 dark:text-amber-400">
-                      Include all {giftedList.length} services to redeem package
-                    </span>
-                  )}
                 </div>
               )}
             </div>
@@ -4099,8 +4135,8 @@ export function RedeemVoucherModal({
             timeSlot: sessions.map((s) => s.startTime).filter(Boolean).join(', ') || null,
             totalDuration: totalBookingDuration,
             currency,
-            subtotal: isPackageVoucher ? voucherAmount : totalBookingPrice,
-            totalAmount: isPackageVoucher ? voucherAmount : netPayablePrice,
+            subtotal: isPackageVoucher ? redeemedBookingTotal : totalBookingPrice,
+            totalAmount: isPackageVoucher ? redeemedBookingTotal : netPayablePrice,
             paymentStatus: 'paid',
             paymentMethod: 'gift_voucher',
             paymentProvider: 'gift_voucher',

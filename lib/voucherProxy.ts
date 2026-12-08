@@ -44,25 +44,26 @@ async function fetchUpstreamJson(path: string, qs: string, headers: Record<strin
   }
 }
 
-/** GET proxy with a short server-side cache. `?refresh=1` bypasses the cache (the result is not stored). */
-export async function cachedVoucherGet(req: NextRequest, path: string, revalidateSeconds: number) {
+/**
+ * GET proxy for gift voucher endpoints.
+ *
+ * Always fetches fresh data from upstream (`cache: 'no-store'`) so asynchronous
+ * server-to-server mutations (e.g., MyFatoorah/Deema payment-link webhooks that
+ * flip a voucher from `payment_pending` to `active`) are reflected immediately
+ * instead of being masked by a stale Next.js data cache.
+ */
+export async function cachedVoucherGet(req: NextRequest, path: string, _revalidateSeconds: number) {
   const params = new URLSearchParams(req.nextUrl.searchParams);
-  const refresh = params.get('refresh') === '1';
   params.delete('refresh');
   const qs = params.toString();
   const headers = getProxyHeaders(req);
 
-  const auth = req.headers.get('authorization') ?? req.cookies.get('ush_access_token')?.value ?? '';
-  const userKey = createHash('sha256').update(auth).digest('hex').slice(0, 24);
-
   try {
-    const data = refresh
-      ? await fetchUpstreamJson(path, qs, headers)
-      : await unstable_cache(() => fetchUpstreamJson(path, qs, headers), ['gift-vouchers', path, userKey, qs], {
-          revalidate: revalidateSeconds,
-          tags: [VOUCHER_CACHE_TAG],
-        })();
-    return NextResponse.json(data, { status: 200 });
+    const data = await fetchUpstreamJson(path, qs, headers);
+    return NextResponse.json(data, {
+      status: 200,
+      headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' },
+    });
   } catch (err) {
     if (err instanceof UpstreamError) {
       let body: unknown;

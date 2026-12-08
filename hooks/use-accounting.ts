@@ -24,13 +24,38 @@ export interface InvoiceLine {
   sequence?: number;
 }
 
+export interface VoucherInvoiceSettlementItem {
+  id: string;
+  booking_invoice_id?: string | null;
+  booking_invoice_name?: string | null;
+  booking_invoice_state?: string | null;
+  settlement_payment_id?: string | null;
+  booking_id?: string | null;
+  booking_number?: string | null;
+  amount: number;
+  currency_code: string;
+  settled_at?: string | null;
+  notes?: string | null;
+}
+
+export interface SettledByVoucherInfo {
+  settlement_id: string;
+  voucher_invoice_id: string;
+  voucher_invoice_name?: string | null;
+  voucher_id?: string | null;
+  voucher_number?: string | null;
+  settlement_payment_id?: string | null;
+  amount: number;
+  settled_at?: string | null;
+}
+
 export interface Invoice {
   id: string;
   company_id: string;
   name: string;
   reference?: string | null;
   invoice_type: 'invoice' | 'bill' | 'credit_note' | string;
-  state: 'draft' | 'posted' | 'paid' | 'cancelled';
+  state: 'draft' | 'posted' | 'partial' | 'paid' | 'cancelled' | string;
   partner_id?: string | null;
   partner_name?: string | null;
   journal_id?: string | null;
@@ -46,6 +71,16 @@ export interface Invoice {
   amount_paid: number;
   amount_residual: number;
   is_reversal?: boolean;
+  source_document_type?: string | null;
+  source_document_id?: string | null;
+  source_document_ref?: string | null;
+  parent_booking_id?: string | null;
+  invoice_role?: 'standard' | 'gift_voucher' | 'voucher_redemption' | 'additional_service' | string;
+  voucher_amount_settled?: number;
+  voucher_amount_remaining?: number;
+  voucher_settlement_status?: 'none' | 'unsettled' | 'partially_settled' | 'fully_settled' | string;
+  voucher_settlements?: VoucherInvoiceSettlementItem[];
+  settled_by_voucher?: SettledByVoucherInfo | null;
   notes?: string | null;
   lines: InvoiceLine[];
   created_at: string;

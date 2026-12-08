@@ -974,10 +974,30 @@ function CustomDateModal({
 
 // ── Invoice Detail Modal ────────────────────────────────────────────────────────
 function InvoiceModal({ invoice, onClose, onRefresh }: { invoice: Invoice; onClose: () => void; onRefresh?: () => void }) {
+  const [detail, setDetail] = useState<Invoice>(invoice);
+  const [loadingDetail, setLoadingDetail] = useState(false);
   const [copied, setCopied] = useState(false);
   const [posting, setPosting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  const loadInvoiceDetail = useCallback(async (invId: string) => {
+    setLoadingDetail(true);
+    try {
+      const res = await authedFetch(`/uanr/api/v1/invoices/${invId}/`);
+      if (res.ok) {
+        const j = await res.json().catch(() => ({}));
+        if (j?.data) setDetail(j.data);
+      }
+    } finally {
+      setLoadingDetail(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    setDetail(invoice);
+    void loadInvoiceDetail(invoice.id);
+  }, [invoice, loadInvoiceDetail]);
 
   const handlePost = async () => {
     setPosting(true); setActionError(null);
@@ -1134,6 +1154,133 @@ function InvoiceModal({ invoice, onClose, onRefresh }: { invoice: Invoice; onClo
               <p className="font-semibold text-rose-600 dark:text-rose-400 mt-0.5">{formatKwd(invoice.amount_residual)}</p>
             </div>
           </div>
+
+          {/* IFRS 15: Settled-by Gift Voucher badge on Booking Redemption invoices */}
+          {detail.settled_by_voucher && (
+            <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div>
+                <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                  Settled via Gift Voucher Invoice
+                </span>
+                <p className="font-semibold text-foreground mt-0.5">
+                  Voucher {detail.settled_by_voucher.voucher_number || detail.settled_by_voucher.voucher_id} · Invoice{' '}
+                  <span className="font-mono font-bold">{detail.settled_by_voucher.voucher_invoice_name || detail.settled_by_voucher.voucher_invoice_id}</span>
+                  {' '}({formatKwd(detail.settled_by_voucher.amount)})
+                </p>
+              </div>
+              {detail.settled_by_voucher.voucher_invoice_id && (
+                <button
+                  type="button"
+                  onClick={() => void loadInvoiceDetail(detail.settled_by_voucher!.voucher_invoice_id)}
+                  className="inline-flex items-center gap-1 rounded-xl border border-emerald-500/40 bg-background px-3 py-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/10 transition cursor-pointer"
+                >
+                  Open Voucher Invoice
+                  <ArrowUpRight className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* IFRS 15: Gift Voucher Settlement Ledger on Gift Voucher invoices */}
+          {(detail.invoice_role === 'gift_voucher' ||
+            detail.source_document_type === 'gift_voucher' ||
+            detail.source_document_type === 'gift_voucher_purchase' ||
+            (detail.voucher_settlements && detail.voucher_settlements.length > 0)) && (
+            <div className="rounded-2xl border border-violet-500/30 bg-violet-500/5 p-4 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-violet-700 dark:text-violet-300">
+                    Gift Voucher Settlement Ledger (IFRS 15 Deferred Revenue)
+                  </h4>
+                  <p className="text-[11px] text-muted-foreground mt-0.5">
+                    Tracks how much of this gift voucher invoice has been settled by redeemed booking invoices and how much remains.
+                  </p>
+                </div>
+                <span
+                  className={cn(
+                    'rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase',
+                    detail.voucher_settlement_status === 'fully_settled'
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                      : detail.voucher_settlement_status === 'partially_settled'
+                      ? 'bg-amber-500/15 text-amber-700 dark:text-amber-400'
+                      : 'bg-slate-500/15 text-slate-700 dark:text-slate-300',
+                  )}
+                >
+                  {(detail.voucher_settlement_status || 'unsettled').replace(/_/g, ' ')}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2.5">
+                <div className="rounded-xl border border-border/50 bg-card p-2.5">
+                  <span className="text-[10px] uppercase font-bold text-muted-foreground">Voucher Total</span>
+                  <p className="text-sm font-extrabold font-mono text-foreground mt-0.5">{formatKwd(detail.amount_total)}</p>
+                </div>
+                <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 p-2.5">
+                  <span className="text-[10px] uppercase font-bold text-emerald-700 dark:text-emerald-400">Settled</span>
+                  <p className="text-sm font-extrabold font-mono text-emerald-700 dark:text-emerald-400 mt-0.5">
+                    {formatKwd(detail.voucher_amount_settled ?? 0)}
+                  </p>
+                </div>
+                <div className="rounded-xl border border-amber-500/20 bg-amber-500/5 p-2.5">
+                  <span className="text-[10px] uppercase font-bold text-amber-700 dark:text-amber-400">Remaining</span>
+                  <p className="text-sm font-extrabold font-mono text-amber-700 dark:text-amber-400 mt-0.5">
+                    {formatKwd(detail.voucher_amount_remaining ?? 0)}
+                  </p>
+                </div>
+              </div>
+
+              {loadingDetail ? (
+                <p className="text-[11px] text-muted-foreground flex items-center gap-1.5">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading settlement records...
+                </p>
+              ) : (detail.voucher_settlements && detail.voucher_settlements.length > 0) ? (
+                <div className="overflow-hidden rounded-xl border border-border/50 bg-card">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-border/40 bg-muted/40 text-[10px] font-bold uppercase text-muted-foreground">
+                      <tr>
+                        <th className="px-3 py-2">Booking Invoice</th>
+                        <th className="px-3 py-2">Booking #</th>
+                        <th className="px-3 py-2">Settled Date</th>
+                        <th className="px-3 py-2 text-right">Settled Amount</th>
+                        <th className="px-3 py-2 text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border/30">
+                      {detail.voucher_settlements.map((s) => (
+                        <tr key={s.id} className="hover:bg-muted/20">
+                          <td className="px-3 py-2 font-mono font-bold text-foreground">
+                            {s.booking_invoice_name || s.booking_invoice_id || '—'}
+                          </td>
+                          <td className="px-3 py-2 font-mono text-muted-foreground">{s.booking_number || '—'}</td>
+                          <td className="px-3 py-2 text-muted-foreground">
+                            {s.settled_at ? formatAccountingDate(s.settled_at.slice(0, 10)) : '—'}
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono font-bold text-emerald-700 dark:text-emerald-400">
+                            {formatKwd(s.amount)}
+                          </td>
+                          <td className="px-3 py-2 text-right">
+                            {s.booking_invoice_id && (
+                              <button
+                                type="button"
+                                onClick={() => void loadInvoiceDetail(s.booking_invoice_id!)}
+                                className="inline-flex items-center gap-1 text-[11px] font-bold text-primary hover:underline cursor-pointer"
+                              >
+                                View <ArrowUpRight className="h-3 w-3" />
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <p className="text-[11px] text-muted-foreground italic">
+                  No booking invoices settled against this gift voucher yet.
+                </p>
+              )}
+            </div>
+          )}
 
           {/* Line Items */}
           <div>

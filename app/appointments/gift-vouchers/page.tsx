@@ -1788,9 +1788,34 @@ function VoucherDetailModal({
     fetchPayments();
   }, [fetchPayments]);
 
+  const refreshVoucher = useCallback(async () => {
+    if (!voucher?.id) return;
+    invalidateVoucherCaches();
+    fetchLinks();
+    fetchPayments();
+    try {
+      const fresh = await fetchVoucherFull<Voucher>(voucher.id, true);
+      if (fresh) setVoucher(fresh);
+    } catch {
+      // keep current voucher state if refresh fails
+    }
+    onRefresh?.();
+  }, [voucher?.id, fetchLinks, fetchPayments, onRefresh]);
+
+  // A redeemed voucher also has a booking settlement payment linked via voucher_id
+  // (payment_source='gift_voucher_settlement', payment_method='gift_voucher').
+  // Exclude settlement payments so the voucher detail always shows its own purchase invoice & payment.
+  const purchasePayments = voucherPayments.filter((p) => {
+    const src = String(p?.payment_source || '').toLowerCase().trim();
+    const method = String(p?.payment_method || '').toLowerCase().trim();
+    const pfor = String(p?.payment_for || '').toLowerCase().trim();
+    if (src === 'gift_voucher_settlement' || method === 'gift_voucher') return false;
+    if (pfor && pfor !== 'gift_voucher' && pfor !== 'gift_voucher_purchase') return false;
+    return true;
+  });
   const latestPayment =
-    voucherPayments.find((p) => Number(p?.total_amount ?? 0) >= 0) ||
-    voucherPayments[0] ||
+    purchasePayments.find((p) => Number(p?.total_amount ?? 0) >= 0) ||
+    purchasePayments[0] ||
     null;
   const activePaymentLink = paymentLinks[0] || null;
 
@@ -1935,12 +1960,39 @@ function VoucherDetailModal({
   );
 
   const isPending = Boolean(
-    voucher.status?.toLowerCase() === 'pending' ||
-    voucher.status?.toLowerCase() === 'payment_pending' ||
-    voucher.status?.toLowerCase() === 'created' ||
-    voucher.status?.toLowerCase().includes('pending') ||
-    isPaymentPending
+    !isPaid &&
+    (
+      voucher.status?.toLowerCase() === 'pending' ||
+      voucher.status?.toLowerCase() === 'payment_pending' ||
+      voucher.status?.toLowerCase() === 'created' ||
+      voucher.status?.toLowerCase().includes('pending') ||
+      isPaymentPending
+    )
   );
+
+  // If the voucher object came from a stale cache as payment_pending/pending,
+  // but uncached payment records or payment links show it is already paid,
+  // immediately fetch the fresh voucher so status flips to active.
+  const reconciledPaidVoucherIdRef = React.useRef<string | null>(null);
+  useEffect(() => {
+    const rawStatus = String(voucher.status || '').toLowerCase().trim();
+    const isStalePendingStatus = rawStatus === 'payment_pending' || rawStatus === 'pending' || rawStatus === 'created';
+    const hasSettledPayment =
+      latestPaymentStatus === 'success' ||
+      latestPaymentStatus === 'paid' ||
+      activePaymentLink?.status === 'paid' ||
+      activePaymentLink?.status === 'success';
+    if (!isStalePendingStatus || !hasSettledPayment || !voucher.id) return;
+    if (reconciledPaidVoucherIdRef.current === voucher.id) return;
+    reconciledPaidVoucherIdRef.current = voucher.id;
+    invalidateVoucherCaches();
+    fetchVoucherFull<Voucher>(voucher.id, true)
+      .then((fresh) => {
+        if (fresh) setVoucher(fresh);
+        onRefresh?.();
+      })
+      .catch(() => undefined);
+  }, [voucher.id, voucher.status, latestPaymentStatus, activePaymentLink?.status, onRefresh]);
 
   const handleCopyPaymentUrl = async () => {
     if (!effectivePaymentUrl) return;
@@ -4276,13 +4328,15 @@ function VoucherDetailModal({
           {activeTab === 'details' ? (
             <>
               {isRedeemed ? (
-                <button
-                  type="button"
-                  onClick={() => onReschedule?.(voucher, bookingId || undefined, booking)}
-                  className="flex-1 flex items-center justify-center gap-2 rounded-xl py-2.5 text-sm font-bold text-white bg-primary hover:bg-primary/90 shadow-sm transition active:scale-[0.98]"
-                >
-                  <RefreshCw className="h-4 w-4" /> Reschedule
-                </button>
+                isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => onReschedule?.(voucher, bookingId || undefined, booking)}
+                    className="flex-1 flex items-center justify-center gap-2 rounded-xl py-2.5 text-sm font-bold text-white bg-primary hover:bg-primary/90 shadow-sm transition active:scale-[0.98]"
+                  >
+                    <RefreshCw className="h-4 w-4" /> Reschedule
+                  </button>
+                )
               ) : (
                 !isPending && !isVoucherCancelled && onShare && (
                   <div className="flex-1 flex justify-center">
@@ -4408,7 +4462,12 @@ function VoucherDetailModal({
       {showMakePaymentModal && (
         <MakePaymentModal
           isOpen={showMakePaymentModal}
-          onClose={() => setShowMakePaymentModal(false)}
+          onClose={() => {
+            setShowMakePaymentModal(false);
+            if (isPending) {
+              void refreshVoucher();
+            }
+          }}
           targetType="voucher"
           targetId={voucher.id}
           targetNumber={voucher.voucher_number}
@@ -4418,12 +4477,10 @@ function VoucherDetailModal({
           customerName={voucher.sender_data?.name || voucher.sender_details?.name || voucher.recipient_data?.name || 'Customer'}
           customerPhone={senderPhone || recipientPhone}
           onPaymentSuccess={() => {
-            fetchLinks();
-            onRefresh?.();
+            void refreshVoucher();
           }}
           onSuccess={() => {
-            fetchLinks();
-            onRefresh?.();
+            void refreshVoucher();
             setShowMakePaymentModal(false);
           }}
         />
@@ -6529,11 +6586,69 @@ export default function GiftVouchersPage() {
     fetchVoucherCreators().then(setCreatorList).catch(() => undefined);
   }, [loadPage, listFilters]);
 
+  // Keep pending vouchers in sync with external payment-link webhooks (MyFatoorah/Deema):
+  // silently refresh the visible page every 5s while any visible row (or opened voucher) is pending,
+  // and immediately whenever the browser tab regains focus.
+  const isPendingVoucherStatus = useCallback((status?: string | null) => {
+    const s = String(status || '').toLowerCase().trim();
+    return s === 'pending' || s === 'created' || s === 'payment_pending' || s.includes('pending');
+  }, []);
+
+  const hasPendingVisible = useMemo(
+    () =>
+      vouchers.some((v) => isPendingVoucherStatus(v.status)) ||
+      Boolean(selectedVoucher && isPendingVoucherStatus(selectedVoucher.status)),
+    [vouchers, selectedVoucher, isPendingVoucherStatus]
+  );
+
+  const silentRefreshPending = useCallback(async () => {
+    try {
+      const res = await fetchVoucherPage<Voucher>(listFilters, page, pageSize, { refresh: true });
+      res.items.forEach((v) => seenRows.current.set(v.id, v));
+      setVouchers(res.items);
+      setTotalCount(res.total);
+      void fetchVoucherStats(listFilters, true).then(setServerStats).catch(() => undefined);
+      if (selectedVoucher && isPendingVoucherStatus(selectedVoucher.status)) {
+        const fresh = await fetchVoucherFull<Voucher>(selectedVoucher.id, true).catch(() => null);
+        if (fresh && String(fresh.status || '').toLowerCase() !== String(selectedVoucher.status || '').toLowerCase()) {
+          setSelectedVoucher(fresh);
+        }
+      }
+    } catch {
+      // non-blocking background refresh
+    }
+  }, [listFilters, page, pageSize, selectedVoucher, isPendingVoucherStatus]);
+
+  useEffect(() => {
+    if (!hasPendingVisible) return;
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void silentRefreshPending();
+      }
+    };
+    const onFocus = () => {
+      void silentRefreshPending();
+    };
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void silentRefreshPending();
+      }
+    }, 5000);
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [hasPendingVisible, silentRefreshPending]);
+
   // Opening a voucher loads its full details (all JSON fields) from the database, then caches them
   const [openingId, setOpeningId] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
   const handleOpenVoucher = useCallback(async (v: Voucher) => {
-    const hit = peekVoucherFull<Voucher>(v.id);
+    const isPendingRow = String(v.status || '').toLowerCase().includes('pending');
+    const hit = isPendingRow ? undefined : peekVoucherFull<Voucher>(v.id);
     if (hit) {
       setSelectedVoucher(hit);
       return;
@@ -6541,13 +6656,19 @@ export default function GiftVouchersPage() {
     setOpeningId(v.id);
     setOpenError(null);
     try {
-      setSelectedVoucher(await fetchVoucherFull<Voucher>(v.id));
+      const fresh = await fetchVoucherFull<Voucher>(v.id, isPendingRow);
+      setSelectedVoucher(fresh);
+      // If a pending voucher was settled externally (e.g. payment link webhook), refresh the list cache too.
+      if (isPendingRow && fresh && String(fresh.status || '').toLowerCase() !== String(v.status || '').toLowerCase()) {
+        invalidateVoucherCaches();
+        void loadPage(true);
+      }
     } catch (err) {
       setOpenError(err instanceof Error ? err.message : 'Failed to load voucher details');
     } finally {
       setOpeningId(null);
     }
-  }, []);
+  }, [loadPage]);
 
   const hasActiveFilters = Boolean(
     searchQuery.trim() || statusFilters.length > 0 || channelFilter !== 'all' ||
@@ -7081,7 +7202,7 @@ export default function GiftVouchersPage() {
                       {/* Voucher Code / Number */}
                       <td
                         onClick={() => handleOpenVoucher(v)}
-                        onMouseEnter={() => { void fetchVoucherFull<Voucher>(v.id).catch(() => undefined); }}
+                        onMouseEnter={() => { if (!String(v.status || '').toLowerCase().includes('pending')) void fetchVoucherFull<Voucher>(v.id).catch(() => undefined); }}
                         className={cn('px-4 py-3 align-top whitespace-nowrap cursor-pointer group hover:bg-muted/30 transition-colors', openingId === v.id && 'opacity-50 pointer-events-none')}
                         title="View voucher details"
                       >
@@ -7274,7 +7395,7 @@ export default function GiftVouchersPage() {
                       {/* Voucher Code (with activation date in place of creation date) */}
                       <td
                         onClick={() => handleOpenVoucher(v)}
-                        onMouseEnter={() => { void fetchVoucherFull<Voucher>(v.id).catch(() => undefined); }}
+                        onMouseEnter={() => { if (!String(v.status || '').toLowerCase().includes('pending')) void fetchVoucherFull<Voucher>(v.id).catch(() => undefined); }}
                         className={cn('px-4 py-3 align-top whitespace-nowrap cursor-pointer group hover:bg-muted/30 transition-colors', openingId === v.id && 'opacity-50 pointer-events-none')}
                         title="View voucher details"
                       >
@@ -7451,7 +7572,7 @@ export default function GiftVouchersPage() {
                       {/* Voucher Code */}
                       <td
                         onClick={() => handleOpenVoucher(v)}
-                        onMouseEnter={() => { void fetchVoucherFull<Voucher>(v.id).catch(() => undefined); }}
+                        onMouseEnter={() => { if (!String(v.status || '').toLowerCase().includes('pending')) void fetchVoucherFull<Voucher>(v.id).catch(() => undefined); }}
                         className={cn('px-4 py-3 align-top whitespace-nowrap cursor-pointer group hover:bg-muted/30 transition-colors', openingId === v.id && 'opacity-50 pointer-events-none')}
                         title="View voucher details"
                       >

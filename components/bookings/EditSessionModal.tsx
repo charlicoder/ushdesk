@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
 import {
-  Scissors, Plus, Trash2, X, Clock, DollarSign,
+  Scissors, Plus, Trash2, X, Clock, Timer, DollarSign,
   AlertCircle, Loader2, CheckCircle2, Search, Sparkles
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -40,6 +40,10 @@ export interface EditSessionModalProps {
   serviceArrangementId?: string;
   /** Paid bookings: services can only be swapped for ones with the same price (no add/remove/price edits). */
   restrictToSamePrice?: boolean;
+  /** Whether the booking is already paid (newly added addons / extra minutes will create a new supplementary invoice & payment). */
+  isPaidBooking?: boolean;
+  /** Whether this booking is a home service (uses home_price_for_extra_minutes when available). */
+  isHomeService?: boolean;
   /** Whether this booking is for a package (compare using individual service price while keeping package pricing). */
   isPackageBooking?: boolean;
   currency?: string;
@@ -47,7 +51,17 @@ export interface EditSessionModalProps {
   onClose: () => void;
   /** Add-ons currently on the session (already gifted/selected) */
   addons?: any[];
-  onUpdate: (updatedServices: EditableServiceItem[], sessionIndex: number, updatedAddons: any[]) => void;
+  /** Current extra minutes on this session */
+  extraMinutes?: number;
+  /** Current extra minutes price on this session */
+  extraMinutesPrice?: number;
+  onUpdate: (
+    updatedServices: EditableServiceItem[],
+    sessionIndex: number,
+    updatedAddons: any[],
+    updatedExtraMinutes?: number,
+    updatedExtraMinutesPrice?: number,
+  ) => void;
 }
 
 interface ApiBranchService {
@@ -56,6 +70,9 @@ interface ApiBranchService {
   duration_minutes?: number;
   base_price?: string | number;
   price?: string | number;
+  extra_minutes?: number;
+  price_for_extra_minutes?: string | number | null;
+  home_price_for_extra_minutes?: string | number | null;
   currency?: string;
   category_name?: string;
   is_packaged_services?: boolean | string;
@@ -70,8 +87,12 @@ export function EditSessionModal({
   branchId,
   serviceArrangementId,
   restrictToSamePrice = false,
+  isPaidBooking = false,
+  isHomeService = false,
   isPackageBooking = false,
   addons: addonsProp,
+  extraMinutes: extraMinutesProp,
+  extraMinutesPrice: extraMinutesPriceProp,
   currency = 'KWD',
   authHeader,
   onClose,
@@ -102,11 +123,26 @@ export function EditSessionModal({
     });
   }, [sessionData]);
 
-  const initialAddons: any[] = Array.isArray(addonsProp)
-    ? addonsProp
-    : (Array.isArray(sessionData.raw?.addons) ? sessionData.raw.addons : []);
-  // Number of add-ons is capped by how many the session already has (gifted)
+  const initialAddons: any[] = useMemo(
+    () =>
+      Array.isArray(addonsProp)
+        ? addonsProp
+        : Array.isArray(sessionData.raw?.addons)
+        ? sessionData.raw.addons
+        : [],
+    [addonsProp, sessionData],
+  );
+  const initialExtraMinutes = Math.max(
+    0,
+    Number(extraMinutesProp ?? sessionData.raw?.extra_minutes ?? 0) || 0,
+  );
+  const initialExtraMinutesPrice = Math.max(
+    0,
+    parseFloat(String(extraMinutesPriceProp ?? sessionData.raw?.price_for_extra_minutes ?? 0)) || 0,
+  );
+
   const [sessionAddons, setSessionAddons] = useState<any[]>(initialAddons);
+  const [sessionExtraMinutes, setSessionExtraMinutes] = useState<number>(initialExtraMinutes);
   const [arrangementAddons, setArrangementAddons] = useState<any[]>([]);
 
   const [services, setServices] = useState<EditableServiceItem[]>(initialServices);
@@ -119,8 +155,10 @@ export function EditSessionModal({
   // Sync when session changes
   useEffect(() => {
     setServices(initialServices);
+    setSessionAddons(initialAddons);
+    setSessionExtraMinutes(initialExtraMinutes);
     setError(null);
-  }, [initialServices]);
+  }, [initialServices, initialAddons, initialExtraMinutes]);
 
   // Fetch available services for this branch
   useEffect(() => {
@@ -217,29 +255,28 @@ export function EditSessionModal({
     return Array.from(map.values()).filter((a) => addonKey(a));
   }, [arrangementAddons, services, branchServices]);
 
-  // Gifted limits per price: you may pick as many add-ons of a price as were originally gifted at that price
-  const priceKey = (a: any) => addonPrice(a).toFixed(3);
-  const giftedLimits = useMemo(() => {
-    const m = new Map<string, number>();
-    initialAddons.forEach((a) => m.set(priceKey(a), (m.get(priceKey(a)) ?? 0) + 1));
-    return m;
-  }, [initialAddons]);
+  // Original included addon keys (already paid / included in booking)
+  const initialAddonKeys = useMemo(
+    () => new Set(initialAddons.map((a) => addonKey(a)).filter(Boolean)),
+    [initialAddons],
+  );
 
+  // All available add-ons (already included + any add-ons from arrangement / included service)
   const selectableAddons = useMemo(() => {
     const map = new Map<string, any>();
     initialAddons.forEach((a) => map.set(addonKey(a), a));
     addonPool.forEach((a) => {
-      if (giftedLimits.has(priceKey(a)) && !map.has(addonKey(a))) map.set(addonKey(a), a);
+      if (!map.has(addonKey(a))) map.set(addonKey(a), a);
     });
-    return Array.from(map.values());
-  }, [initialAddons, addonPool, giftedLimits]);
-
-  const selectedCountForPrice = (a: any) => sessionAddons.filter((x) => priceKey(x) === priceKey(a)).length;
+    return Array.from(map.values()).filter((a) => addonKey(a));
+  }, [initialAddons, addonPool]);
 
   const handleToggleAddon = (a: any) => {
     const key = addonKey(a);
     const isOn = sessionAddons.some((x) => addonKey(x) === key);
     if (isOn) {
+      // On paid bookings, keep already-paid included add-ons intact so we don't under-deliver
+      if (isPaidBooking && initialAddonKeys.has(key)) return;
       setSessionAddons((prev) => prev.filter((x) => addonKey(x) !== key));
       return;
     }
@@ -250,21 +287,60 @@ export function EditSessionModal({
       price: a.price ?? a.base_price ?? 0,
       duration_minutes: a.duration_minutes ?? a.duration ?? 0,
     };
-    const limit = giftedLimits.get(priceKey(a)) ?? 0;
-    if (limit <= 0) return;
-    if (selectedCountForPrice(a) >= limit) {
-      // Switch: at the limit for this price → replace one selected add-on of the same price
-      setSessionAddons((prev) => {
-        const idx = prev.findIndex((x) => priceKey(x) === priceKey(a));
-        if (idx < 0) return prev;
-        const next = [...prev];
-        next[idx] = picked;
-        return next;
-      });
-      return;
-    }
     setSessionAddons((prev) => [...prev, picked]);
   };
+
+  // Extra-minutes configuration from the included service(s) — only enabled when the
+  // service actually defines extra_minutes > 0 and price_for_extra_minutes > 0.
+  const extraMinuteConfig = useMemo(() => {
+    for (const sv of services) {
+      const full = branchServices.find((b) => String(b.id) === String(sv.service_id));
+      const rawUnit = Number(full?.extra_minutes ?? sv?.service_data?.extra_minutes ?? 0) || 0;
+      const homeRate = parseFloat(
+        String(full?.home_price_for_extra_minutes ?? sv?.service_data?.home_price_for_extra_minutes ?? ''),
+      );
+      const stdRate = parseFloat(
+        String(full?.price_for_extra_minutes ?? sv?.service_data?.price_for_extra_minutes ?? 0),
+      );
+      const pricePerUnit =
+        isHomeService && !isNaN(homeRate) && homeRate > 0
+          ? homeRate
+          : !isNaN(stdRate) && stdRate > 0
+          ? stdRate
+          : 0;
+      if (rawUnit > 0 && pricePerUnit > 0) {
+        return { unit: rawUnit, pricePerUnit, supported: true };
+      }
+    }
+    if (initialExtraMinutes > 0 && initialExtraMinutesPrice > 0) {
+      const unit = 30;
+      const pricePerUnit = Number(((initialExtraMinutesPrice / initialExtraMinutes) * unit).toFixed(3));
+      return { unit, pricePerUnit, supported: pricePerUnit > 0 };
+    }
+    return { unit: 0, pricePerUnit: 0, supported: false };
+  }, [services, branchServices, isHomeService, initialExtraMinutes, initialExtraMinutesPrice]);
+  const hasExtraTime = extraMinuteConfig.supported && extraMinuteConfig.unit > 0 && extraMinuteConfig.pricePerUnit > 0;
+
+  const addedExtraMinutes = Math.max(0, sessionExtraMinutes - initialExtraMinutes);
+  const addedExtraMinutesPrice = useMemo(() => {
+    if (addedExtraMinutes <= 0 || extraMinuteConfig.unit <= 0) return 0;
+    return Number(((addedExtraMinutes / extraMinuteConfig.unit) * extraMinuteConfig.pricePerUnit).toFixed(3));
+  }, [addedExtraMinutes, extraMinuteConfig]);
+
+  const totalExtraMinutesPrice = useMemo(
+    () => Number((initialExtraMinutesPrice + addedExtraMinutesPrice).toFixed(3)),
+    [initialExtraMinutesPrice, addedExtraMinutesPrice],
+  );
+
+  const newlyAddedAddons = useMemo(
+    () => sessionAddons.filter((a) => !initialAddonKeys.has(addonKey(a))),
+    [sessionAddons, initialAddonKeys],
+  );
+  const newlyAddedAddonsPrice = useMemo(
+    () => Number(newlyAddedAddons.reduce((sum, a) => sum + addonPrice(a), 0).toFixed(3)),
+    [newlyAddedAddons],
+  );
+  const newExtraChargeTotal = Number((newlyAddedAddonsPrice + addedExtraMinutesPrice).toFixed(3));
 
   // Filter branch services (only those the session's room offers)
   const filteredAvailableServices = useMemo(() => {
@@ -435,7 +511,7 @@ export function EditSessionModal({
       setError('Please add at least one service to this session.');
       return;
     }
-    onUpdate(services, sessionIndex, sessionAddons);
+    onUpdate(services, sessionIndex, sessionAddons, sessionExtraMinutes, totalExtraMinutesPrice);
     onClose();
   };
 
@@ -560,38 +636,131 @@ export function EditSessionModal({
             </div>
           </div>
 
-          {/* Add-ons: switch among same-price add-ons (count per price stays as booked) */}
+          {/* Add-ons: existing included add-ons + allow adding new add-ons */}
           {selectableAddons.length > 0 && (
             <div className="space-y-2">
-              <span className="text-xs font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
-                <Sparkles className="h-3.5 w-3.5 text-violet-500" />
-                Add-ons ({sessionAddons.length}/{initialAddons.length} selected)
-              </span>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
+                  <Sparkles className="h-3.5 w-3.5 text-violet-500" />
+                  Add-ons ({sessionAddons.length} selected)
+                </span>
+                {newlyAddedAddons.length > 0 && (
+                  <span className="text-[11px] font-bold text-violet-700 dark:text-violet-300">
+                    +{newlyAddedAddons.length} new (+{newlyAddedAddonsPrice.toFixed(3)} {currency})
+                  </span>
+                )}
+              </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {selectableAddons.map((a) => {
-                  const checked = sessionAddons.some((x) => addonKey(x) === addonKey(a));
-                  const full = false; // at the limit, picking another same-price add-on switches (replaces) it
+                  const key = addonKey(a);
+                  const checked = sessionAddons.some((x) => addonKey(x) === key);
+                  const isIncluded = initialAddonKeys.has(key);
+                  const locked = isPaidBooking && isIncluded && checked;
+                  const price = addonPrice(a);
+                  const dur = Number(a.duration_minutes ?? a.duration ?? 0) || 0;
                   return (
                     <label
-                      key={addonKey(a)}
+                      key={key}
                       className={cn(
-                        'flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-semibold transition',
+                        'flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs font-semibold transition',
                         checked ? 'border-violet-500/50 bg-violet-500/10 text-foreground' : 'border-border/70 bg-muted/20 text-foreground',
-                        full ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+                        locked ? 'opacity-85 cursor-default' : 'cursor-pointer hover:border-violet-400/60'
                       )}
                     >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        disabled={full}
-                        onChange={() => handleToggleAddon(a)}
-                        className="h-3.5 w-3.5 accent-violet-500 shrink-0"
-                      />
-                      <span className="truncate">{String(a.name ?? a.addon_name ?? 'Add-on')}</span>
+                      <span className="flex items-center gap-2 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={locked}
+                          onChange={() => handleToggleAddon(a)}
+                          className="h-3.5 w-3.5 accent-violet-500 shrink-0"
+                        />
+                        <span className="truncate">{String(a.name ?? a.addon_name ?? 'Add-on')}</span>
+                      </span>
+                      <span className="shrink-0 flex items-center gap-1.5 text-[10px]">
+                        {isIncluded ? (
+                          <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 font-bold text-emerald-700 dark:text-emerald-400">
+                            Included
+                          </span>
+                        ) : (
+                          <span className="font-mono font-bold text-violet-700 dark:text-violet-300">
+                            +{price.toFixed(3)} {currency}{dur > 0 ? ` · +${dur}m` : ''}
+                          </span>
+                        )}
+                      </span>
                     </label>
                   );
                 })}
               </div>
+            </div>
+          )}
+
+          {/* Extra Time for the included service (only shown when the service has extra time & price configured) */}
+          {hasExtraTime && (
+            <div className="space-y-2.5 pt-1">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
+                  <Timer className="h-3.5 w-3.5 text-muted-foreground" />
+                  <span>Extra Time</span>
+                  <span className="font-medium normal-case tracking-normal text-muted-foreground">
+                    ({extraMinuteConfig.pricePerUnit.toFixed(3)} {currency} / {extraMinuteConfig.unit} min)
+                  </span>
+                </span>
+                {initialExtraMinutes > 0 && (
+                  <span className="text-[11px] font-semibold text-muted-foreground">
+                    Included: {initialExtraMinutes} min
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-3 gap-2.5">
+                {[0, extraMinuteConfig.unit, extraMinuteConfig.unit * 2].map((addMins) => {
+                  const mins = initialExtraMinutes + addMins;
+                  const active = sessionExtraMinutes === mins;
+                  const addPrice =
+                    addMins > 0
+                      ? ((addMins / extraMinuteConfig.unit) * extraMinuteConfig.pricePerUnit).toFixed(3)
+                      : null;
+                  return (
+                    <button
+                      key={addMins}
+                      type="button"
+                      onClick={() => setSessionExtraMinutes(mins)}
+                      className={cn(
+                        'flex flex-col items-center justify-center rounded-2xl border px-3 py-3.5 text-center transition cursor-pointer',
+                        active
+                          ? 'border-[#b85d63] bg-[#b85d63]/10 text-[#b85d63] dark:border-primary dark:bg-primary/15 dark:text-primary shadow-xs'
+                          : 'border-border/70 bg-background text-foreground hover:border-border hover:bg-muted/40',
+                      )}
+                    >
+                      <span className="text-xs font-extrabold leading-tight">
+                        {addMins === 0 ? 'None' : `+${addMins} min`}
+                      </span>
+                      {addPrice && (
+                        <span
+                          className={cn(
+                            'text-[11px] font-semibold mt-0.5 font-mono',
+                            active ? 'text-[#b85d63]/90 dark:text-primary/90' : 'text-muted-foreground',
+                          )}
+                        >
+                          +{addPrice} {currency}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {isPaidBooking && newExtraChargeTotal > 0 && (
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] font-semibold text-amber-800 dark:text-amber-300 flex items-center justify-between gap-2">
+              <span>
+                Booking is already paid — saving will create a new supplementary invoice &amp; pending payment record for the newly added items.
+              </span>
+              <span className="font-mono font-extrabold shrink-0">
+                +{newExtraChargeTotal.toFixed(3)} {currency}
+              </span>
             </div>
           )}
 
