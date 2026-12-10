@@ -33,6 +33,36 @@ export interface PaymentLink {
   paid_at: string | null;
   created_at?: string | null;
   needs_attention?: string | null;
+  split_leg?: number | null;
+}
+
+export interface SplitPaymentLegSummary {
+  leg: number;
+  amount: number;
+  currency: string;
+  status: string;
+  payment_id: string;
+  payment_number?: string | null;
+  payment_provider?: string | null;
+  payment_method?: string | null;
+  payment_through?: string | null;
+  payment_url?: string | null;
+  transaction_id?: string | null;
+  reference_id?: string | null;
+  track_id?: string | null;
+  paid_at?: string | null;
+}
+
+export interface ConfirmSplitLegResponse {
+  payment_id: string;
+  payment_number?: string | null;
+  split_leg: number;
+  amount: number;
+  is_fully_paid: boolean;
+  paid_amount: number;
+  remaining_amount: number;
+  total_amount: number;
+  split_payments: SplitPaymentLegSummary[];
 }
 
 export interface PaymentLinkRefund {
@@ -82,6 +112,7 @@ export const paymentLinksApi = {
       invoice_number?: string | null;
       gateway?: string | null;
       expiry_minutes?: number;
+      split_leg?: number | null;
     } = {}
   ) => {
     const payload: Record<string, unknown> = {
@@ -94,11 +125,32 @@ export const paymentLinksApi = {
     if (opts.expiry_minutes !== undefined) payload.expiry_minutes = opts.expiry_minutes;
     if (opts.invoice_id) payload.invoice_id = opts.invoice_id;
     if (opts.invoice_number) payload.invoice_number = opts.invoice_number;
+    if (opts.split_leg !== undefined && opts.split_leg !== null) payload.split_leg = opts.split_leg;
     return request<PaymentLink>('/', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
   },
+
+  confirmSplitLeg: (payload: {
+    target_type: PaymentLinkTarget;
+    target_id: string;
+    split_leg: 1 | 2;
+    amount: number | string;
+    provider: string;
+    payment_method?: string | null;
+    payment_gateway?: string | null;
+    reference_id?: string | null;
+    transaction_id?: string | null;
+    notes?: string | null;
+    invoice_id?: string | null;
+    invoice_number?: string | null;
+    paid_at?: string | null;
+  }) =>
+    request<ConfirmSplitLegResponse>('/split-confirm/', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   list: (target_type: PaymentLinkTarget, target_id: string) =>
     request<PaymentLink[]>(`/?target_type=${target_type}&target_id=${encodeURIComponent(target_id)}`),

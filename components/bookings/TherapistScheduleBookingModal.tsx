@@ -1491,6 +1491,7 @@ export function TherapistScheduleBookingModal({
         customerName={createdBookingInfo.customerName}
         customerPhone={createdBookingInfo.customerPhone}
         initialProviderId="knet_card"
+        allowSplitPayment={true}
         onSuccess={() => {
           setShowMakePayment(false);
           onSuccess?.();

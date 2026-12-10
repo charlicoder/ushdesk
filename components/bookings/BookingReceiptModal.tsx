@@ -81,6 +81,26 @@ export interface BookingReceiptData {
   isPartialRedeem?: boolean;
   redeemedServices?: Array<{ name?: string; duration?: number | string }> | null;
   remainingServices?: Array<{ name?: string; duration?: number | string }> | null;
+  /** Multiple invoices attached to this booking (e.g. primary/voucher + additional charges or split legs). */
+  invoices?: Array<{
+    invoiceNumber?: string | null;
+    title?: string | null;
+    invoiceRole?: string | null;
+    splitLeg?: number | null;
+    amount?: number | string | null;
+    currency?: string | null;
+    paymentMethod?: string | null;
+    paymentProvider?: string | null;
+    paymentNumber?: string | null;
+    notes?: string | null;
+    status?: string | null;
+    items?: Array<{
+      label: string;
+      value?: string | null;
+      isHeader?: boolean;
+      indent?: boolean;
+    }> | null;
+  }> | null;
 }
 
 interface BookingReceiptModalProps {
@@ -331,11 +351,53 @@ export function BookingReceiptModal({ data, onClose }: BookingReceiptModalProps)
     ? (subtotalNum > 0 ? subtotalNum : resolvedPackagePrice)
     : resolvedPackagePrice;
 
-  // For voucher bookings show the voucher code; for all others show the booking number.
-  // Fall back to invoice number only as a last resort.
-  const receiptRefNumber = data.isVoucherRedemption && data.voucherCode
-    ? data.voucherCode
-    : (data.bookingNumber || data.invoiceNumber || data.reference || 'RECEIPT');
+  // Always show booking number at the top (never replace it with voucher number).
+  // Fall back to reference or invoice number only when bookingNumber is absent.
+  const receiptRefNumber =
+    data.bookingNumber || data.reference || data.invoiceNumber || 'RECEIPT';
+
+  const receiptInvoices = useMemo(() => {
+    const raw = Array.isArray(data.invoices) ? data.invoices : [];
+    return raw
+      .filter((inv) => inv && (inv.invoiceNumber || Number(inv.amount ?? 0) > 0))
+      .map((inv, idx) => {
+        const role = String(inv.invoiceRole || '').toLowerCase().trim();
+        const isVoucherInv =
+          role === 'voucher_redemption' ||
+          String(inv.paymentMethod || '').toLowerCase().includes('voucher') ||
+          String(inv.paymentProvider || '').toLowerCase().includes('voucher');
+        const isAddlInv = role === 'additional_service';
+        const isSplitInv = role === 'split_payment' || inv.splitLeg != null;
+        const defaultTitle = isAddlInv
+          ? 'Additional Charges'
+          : isVoucherInv
+          ? 'Voucher Redemption'
+          : isSplitInv
+          ? `Split Payment (${inv.splitLeg ?? idx + 1}/${raw.length})`
+          : 'Primary Booking';
+        return {
+          invoiceNumber: String(inv.invoiceNumber || '').trim() || null,
+          title: String(inv.title || '').trim() || defaultTitle,
+          invoiceRole: role,
+          amount: parseFloat(String(inv.amount ?? '0')) || 0,
+          methodLabel: getNormalizedPaymentMethod(
+            inv.paymentMethod,
+            inv.paymentProvider,
+            false,
+            isVoucherInv
+          ),
+          notes: inv.notes ? String(inv.notes).trim() : null,
+          items: Array.isArray(inv.items) ? inv.items : null,
+        };
+      });
+  }, [data.invoices]);
+  const hasMultipleInvoices = receiptInvoices.length > 1;
+  const multiInvoicesTotal = hasMultipleInvoices
+    ? receiptInvoices.reduce((sum, inv) => sum + inv.amount, 0)
+    : finalTotalNum;
+  const effectiveDisplayTotal = hasMultipleInvoices && multiInvoicesTotal > 0 ? multiInvoicesTotal : totalNum;
+  const effectiveDisplaySubtotal = hasMultipleInvoices && multiInvoicesTotal > 0 ? multiInvoicesTotal + discountNum : subtotalNum;
+  const effectiveDisplayFinalTotal = hasMultipleInvoices && multiInvoicesTotal > 0 ? multiInvoicesTotal : finalTotalNum;
   const customerLine = `${data.customerName || 'Valued Guest'}${data.customerPhone ? `, ${data.customerPhone}` : ''}`;
   const formattedBranch = formatBranchName(data.branchName);
   const branchAddress = getBranchAddress(data.branchName, data.branchAddress);
@@ -510,8 +572,15 @@ export function BookingReceiptModal({ data, onClose }: BookingReceiptModalProps)
           .text-xs { font-size: 11px; }
           .text-sm { font-size: 13px; }
           .text-base { font-size: 14px; }
+          .text-\\[10px\\] { font-size: 10px; }
+          .text-\\[11px\\] { font-size: 10.5px; }
+          .gap-2 { gap: 8px; }
+          .pl-3 { padding-left: 12px; }
+          .mt-0\\.5 { margin-top: 2px; }
+          .mb-1 { margin-bottom: 4px; }
           .space-y-0\\.5 > * + * { margin-top: 2px; }
           .space-y-1 > * + * { margin-top: 4px; }
+          .space-y-1\\.5 > * + * { margin-top: 6px; }
           .space-y-2 > * + * { margin-top: 8px; }
           .w-1\\/2 { width: 50%; }
           .w-full { width: 100%; }
@@ -618,186 +687,321 @@ export function BookingReceiptModal({ data, onClose }: BookingReceiptModalProps)
             {/* Dashed line */}
             <div className="border-t border-dashed border-black my-2.5" />
 
-            {/* Items List */}
-            {isPackageServiceBooking ? (
-              <div className="my-1.5 text-xs text-black">
-                {/* 1. Package Name and Package Price */}
-                <div className="flex justify-between items-start gap-2">
-                  <div className="flex items-start gap-2 min-w-0 flex-1">
-                    <span className="shrink-0">1</span>
-                    <span className="text-left break-words">
-                      {toTitleCase(resolvedPackageName || data.serviceName || 'Spa Package')}
-                    </span>
-                  </div>
-                  <span className="font-mono shrink-0 text-right pl-2">
-                    {displayPackagePrice.toFixed(2)}
-                  </span>
-                </div>
-
-                {/* 2. Included Services List */}
-                {data.services && data.services.length > 0 && (
-                  <div className="pl-5 mt-1 space-y-0.5 text-[11px] text-black">
-                    <p className="text-[10px] font-semibold tracking-wider text-black pt-0.5">
-                      Included Services:
-                    </p>
-                    {data.services.map((svc, sIdx) => (
-                      <div key={`pkg-svc-${sIdx}`} className="flex justify-between items-center text-black">
-                        <span className="text-black truncate">
-                          #{sIdx + 1} {toTitleCase(svc.name)}
-                          {Number(svc.duration ?? 0) > 0 && !String(svc.name).includes(String(svc.duration)) ? ` (${svc.duration}m)` : ''}
-                        </span>
-                        <span className="text-[10px] text-black">Included</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {/* 3. Included Add-ons */}
-                {data.addons && data.addons.length > 0 && (
-                  <div className="pl-5 mt-1 space-y-0.5 text-[11px] text-black">
-                    <p className="text-[10px] font-semibold tracking-wider text-black pt-0.5">
-                      Included Add-ons:
-                    </p>
-                    {data.addons.map((addon, aIdx) => (
-                      <div key={`pkg-addon-${aIdx}`} className="flex justify-between items-center text-black">
-                        <span className="text-black truncate">
-                          + {toTitleCase(addon.name)}
-                          {Number(addon.duration ?? 0) > 0 ? ` (${addon.duration}m)` : ''}
-                        </span>
-                        <span className="text-[10px] text-black">Included</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {/* 4. Extra Time if any */}
-                {Number(data.extraMinutes ?? 0) > 0 && (
-                  <div className="pl-5 mt-0.5 text-[11px] text-black flex justify-between items-center">
-                    <span className="text-black">
-                      + Extra Time ({data.extraMinutes}m)
-                    </span>
-                    <span className="text-[10px] text-black">Included</span>
-                  </div>
-                )}
-              </div>
-            ) : (
-              /* Regular Services (show each service with its price) */
-              <div className="space-y-1">
-                {itemsList.map((item, idx) => (
-                  <div key={idx} className="my-1.5 text-xs text-black">
+            {/* Single-invoice layout: Items List + Totals + Signature + Payment */}
+            {!hasMultipleInvoices ? (
+              <>
+                {/* Items List */}
+                {isPackageServiceBooking ? (
+                  <div className="my-1.5 text-xs text-black">
+                    {/* 1. Package Name and Package Price */}
                     <div className="flex justify-between items-start gap-2">
                       <div className="flex items-start gap-2 min-w-0 flex-1">
-                        <span className="shrink-0">{idx + 1}</span>
+                        <span className="shrink-0">1</span>
                         <span className="text-left break-words">
-                          {toTitleCase(item.name)}
-                          {Number(item.duration ?? 0) > 0 && !item.name.toLowerCase().includes(String(item.duration)) ? ` ${item.duration}` : ''}
+                          {toTitleCase(resolvedPackageName || data.serviceName || 'Spa Package')}
                         </span>
                       </div>
                       <span className="font-mono shrink-0 text-right pl-2">
-                        {item.price.toFixed(2)}
+                        {displayPackagePrice.toFixed(2)}
                       </span>
                     </div>
-                    {item.nameAr && (
-                      <div className="text-[11px] text-black pr-2 text-right mt-0.5" dir="rtl">
-                        {item.nameAr}
+
+                    {/* 2. Included Services List */}
+                    {data.services && data.services.length > 0 && (
+                      <div className="pl-5 mt-1 space-y-0.5 text-[11px] text-black">
+                        <p className="text-[10px] font-semibold tracking-wider text-black pt-0.5">
+                          Included Services:
+                        </p>
+                        {data.services.map((svc, sIdx) => (
+                          <div key={`pkg-svc-${sIdx}`} className="flex justify-between items-center text-black">
+                            <span className="text-black truncate">
+                              #{sIdx + 1} {toTitleCase(svc.name)}
+                              {Number(svc.duration ?? 0) > 0 && !String(svc.name).includes(String(svc.duration)) ? ` (${svc.duration}m)` : ''}
+                            </span>
+                            <span className="text-[10px] text-black">Included</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* 3. Included Add-ons */}
+                    {data.addons && data.addons.length > 0 && (
+                      <div className="pl-5 mt-1 space-y-0.5 text-[11px] text-black">
+                        <p className="text-[10px] font-semibold tracking-wider text-black pt-0.5">
+                          Included Add-ons:
+                        </p>
+                        {data.addons.map((addon, aIdx) => {
+                          const aPrice = parseFloat(String(addon.price ?? 0)) || 0;
+                          return (
+                            <div key={`pkg-addon-${aIdx}`} className="flex justify-between items-center text-black">
+                              <span className="text-black truncate">
+                                + {toTitleCase(addon.name)}
+                                {Number(addon.duration ?? 0) > 0 ? ` (${addon.duration}m)` : ''}
+                              </span>
+                              <span className={aPrice > 0 ? 'font-mono text-[11px] text-black' : 'text-[10px] text-black'}>
+                                {aPrice > 0 ? aPrice.toFixed(2) : 'Included'}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* 4. Extra Time if any */}
+                    {Number(data.extraMinutes ?? 0) > 0 && (
+                      <div className="pl-5 mt-0.5 text-[11px] text-black flex justify-between items-center">
+                        <span className="text-black">
+                          + Extra Time ({data.extraMinutes}m)
+                        </span>
+                        <span className={extraPriceNum > 0 ? 'font-mono text-[11px] text-black' : 'text-[10px] text-black'}>
+                          {extraPriceNum > 0 ? extraPriceNum.toFixed(2) : 'Included'}
+                        </span>
                       </div>
                     )}
                   </div>
-                ))}
+                ) : (
+                  /* Regular Services (show each service with its price) */
+                  <div className="space-y-1">
+                    {itemsList.map((item, idx) => (
+                      <div key={idx} className="my-1.5 text-xs text-black">
+                        <div className="flex justify-between items-start gap-2">
+                          <div className="flex items-start gap-2 min-w-0 flex-1">
+                            <span className="shrink-0">{idx + 1}</span>
+                            <span className="text-left break-words">
+                              {toTitleCase(item.name)}
+                              {Number(item.duration ?? 0) > 0 && !item.name.toLowerCase().includes(String(item.duration)) ? ` ${item.duration}` : ''}
+                            </span>
+                          </div>
+                          <span className="font-mono shrink-0 text-right pl-2">
+                            {item.price.toFixed(2)}
+                          </span>
+                        </div>
+                        {item.nameAr && (
+                          <div className="text-[11px] text-black pr-2 text-right mt-0.5" dir="rtl">
+                            {item.nameAr}
+                          </div>
+                        )}
+                      </div>
+                    ))}
 
-                {/* Add-ons for regular services */}
-                {displayAddons.length > 0 && displayAddons.map((addon, aIdx) => {
-                  const aPrice = addon.numPrice;
-                  return (
-                    <div key={`addon-${aIdx}`} className="my-1 text-xs text-black flex justify-between items-start pl-4 gap-2">
-                      <span className="truncate">+ {toTitleCase(addon.name)}{addon.duration ? ` (${addon.duration}m)` : ''}</span>
-                      <span className="font-mono shrink-0 text-right">
-                        {aPrice.toFixed(2)}
-                      </span>
-                    </div>
-                  );
-                })}
+                    {/* Add-ons for regular services */}
+                    {displayAddons.length > 0 && displayAddons.map((addon, aIdx) => {
+                      const aPrice = addon.numPrice;
+                      return (
+                        <div key={`addon-${aIdx}`} className="my-1 text-xs text-black flex justify-between items-start pl-4 gap-2">
+                          <span className="truncate">+ {toTitleCase(addon.name)}{addon.duration ? ` (${addon.duration}m)` : ''}</span>
+                          <span className="font-mono shrink-0 text-right">
+                            {aPrice.toFixed(2)}
+                          </span>
+                        </div>
+                      );
+                    })}
 
-                {/* Extra Time for regular services */}
-                {Number(data.extraMinutes ?? 0) > 0 && (
-                  <div className="my-1 text-xs text-black flex justify-between items-start pl-4 gap-2">
-                    <span className="truncate">+ Extra Time ({data.extraMinutes}m)</span>
-                    <span className="font-mono shrink-0 text-right">{displayExtraPrice.toFixed(2)}</span>
+                    {/* Extra Time for regular services */}
+                    {Number(data.extraMinutes ?? 0) > 0 && (
+                      <div className="my-1 text-xs text-black flex justify-between items-start pl-4 gap-2">
+                        <span className="truncate">+ Extra Time ({data.extraMinutes}m)</span>
+                        <span className="font-mono shrink-0 text-right">{displayExtraPrice.toFixed(2)}</span>
+                      </div>
+                    )}
                   </div>
                 )}
-              </div>
+
+                {/* Dashed line */}
+                <div className="border-t border-dashed border-black my-2.5" />
+
+                {/* Subtotal, Tax, Discount, Total, Gratuity */}
+                <div className="space-y-1 text-xs text-black">
+                  <div className="flex justify-between items-center">
+                    <span className="w-1/2 text-right pr-4">Sub total</span>
+                    <span className="font-mono text-right w-1/2">{subtotalNum.toFixed(2)}</span>
+                  </div>
+                  <div className="flex justify-between items-center">
+                    <span className="w-1/2 text-right pr-4">Tax (None 0%)</span>
+                    <span className="font-mono text-right w-1/2">0.00</span>
+                  </div>
+                  <div className="flex justify-between items-center">
+                    <span className="w-1/2 text-right pr-4">Discount</span>
+                    <span className="font-mono text-right w-1/2">{discountNum > 0 ? `-${discountNum.toFixed(2)}` : '0.00'}</span>
+                  </div>
+                  {discountNum > 0 && data.discountRequestedBy && (
+                    <div className="flex justify-between items-center text-[10px]">
+                      <span className="w-1/2 text-right pr-4">Requested By</span>
+                      <span className="text-right w-1/2 font-medium">{data.discountRequestedBy}</span>
+                    </div>
+                  )}
+                  {discountNum > 0 && (
+                    <div className="text-center text-[10px] pt-0.5 font-medium">
+                      * Discounted booking — Non-refundable *
+                    </div>
+                  )}
+                  <div className="flex justify-between items-center font-bold">
+                    <span className="w-1/2 text-right pr-4 font-bold">Total</span>
+                    <span className="font-mono text-right w-1/2 font-bold">{totalNum.toFixed(2)}</span>
+                  </div>
+                  <div className="flex justify-between items-center pt-0.5">
+                    <span className="w-1/2 text-right pr-4">Gratuity</span>
+                    <span className="font-mono text-right w-1/2">0.00</span>
+                  </div>
+                </div>
+
+                {/* Dashed line */}
+                <div className="border-t border-dashed border-black my-1.5" />
+
+                {/* Final Total */}
+                <div className="flex justify-between items-center text-xs font-bold text-black">
+                  <span className="w-1/2 text-right pr-4 text-sm font-bold">Final Total</span>
+                  <span className="font-mono text-right w-1/2 text-sm font-bold">{finalTotalNum.toFixed(2)}</span>
+                </div>
+
+                {/* Dashed line */}
+                <div className="border-t border-dashed border-black my-1.5" />
+
+                {/* Signature */}
+                <div className="flex justify-between items-center text-xs text-black py-0.5">
+                  <span className="w-1/2 text-right pr-4">Signature</span>
+                  <span className="w-1/2 text-right border-b border-black inline-block h-3" />
+                </div>
+
+                {/* Dashed line */}
+                <div className="border-t border-dashed border-black my-1.5" />
+
+                {/* Payment & Change */}
+                <div className="space-y-1 text-xs text-black">
+                  <div className="flex justify-between items-center">
+                    <span>{normalizedPaymentMethod}</span>
+                    <span className="font-mono">{finalTotalNum.toFixed(2)}</span>
+                  </div>
+                  <div className="flex justify-between items-center">
+                    <span>Change</span>
+                    <span className="font-mono">0.00</span>
+                  </div>
+                </div>
+              </>
+            ) : (
+              /* Multiple Invoices layout: each invoice with its own description underneath, then Payment & Change, then Combined Totals at the bottom */
+              <>
+                <div className="space-y-2.5 text-xs text-black my-1.5">
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-black text-center">
+                    Invoices Summary ({receiptInvoices.length})
+                  </p>
+                  {receiptInvoices.map((inv, idx) => (
+                    <div key={inv.invoiceNumber || `rcpt-inv-${idx}`} className="space-y-1">
+                      <div className="flex justify-between items-start gap-2">
+                        <span className="font-bold text-black min-w-0 flex-1 break-words">
+                          {idx + 1}. {inv.title}
+                        </span>
+                        <span className="font-mono font-bold shrink-0 text-right">
+                          {inv.amount.toFixed(2)}
+                        </span>
+                      </div>
+                      {/* Respectively attached description lines under this invoice */}
+                      {inv.items && inv.items.length > 0 ? (
+                        <div className="pl-3 pt-0.5 space-y-0.5 text-[11px] text-black">
+                          {inv.items.map((line, lIdx) =>
+                            line.isHeader ? (
+                              <p
+                                key={`inv-${idx}-ln-${lIdx}`}
+                                className="text-[10px] font-semibold tracking-wider text-black pt-0.5"
+                              >
+                                {line.label}
+                              </p>
+                            ) : (
+                              <div
+                                key={`inv-${idx}-ln-${lIdx}`}
+                                className={`flex justify-between items-start gap-2 text-black${line.indent ? ' pl-2' : ''}`}
+                              >
+                                <span className="text-left break-words min-w-0 flex-1">
+                                  {line.label}
+                                </span>
+                                {line.value != null && (
+                                  <span
+                                    className={
+                                      line.value === 'Included'
+                                        ? 'text-[10px] text-black shrink-0'
+                                        : 'font-mono text-[11px] text-black shrink-0 text-right'
+                                    }
+                                  >
+                                    {line.value}
+                                  </span>
+                                )}
+                              </div>
+                            )
+                          )}
+                        </div>
+                      ) : inv.notes ? (
+                        <div className="pl-3 pt-0.5 text-[11px] text-black">
+                          <p className="text-left break-words">
+                            {inv.notes.replace(/\s+to\s+Booking\s+BOK\/\S+/i, '').trim()}
+                          </p>
+                        </div>
+                      ) : null}
+                      {/* Per-invoice total / payment line under its respective invoice details */}
+                      <div className="pl-3 pt-1 flex justify-between items-center gap-2 text-[11px] font-semibold text-black">
+                        <span className="truncate">
+                          {inv.methodLabel}{inv.invoiceNumber ? ` (${inv.invoiceNumber})` : ''}
+                        </span>
+                        <span className="font-mono shrink-0">{inv.amount.toFixed(2)}</span>
+                      </div>
+                      {idx < receiptInvoices.length - 1 && (
+                        <div className="border-t border-dashed border-black my-1.5" />
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                {/* Dashed line */}
+                <div className="border-t border-dashed border-black my-1.5" />
+
+                {/* Combined Total of All Invoices */}
+                <div className="space-y-1 text-xs text-black">
+                  <div className="flex justify-between items-center">
+                    <span className="w-1/2 text-right pr-4">Sub total</span>
+                    <span className="font-mono text-right w-1/2">{effectiveDisplaySubtotal.toFixed(2)}</span>
+                  </div>
+                  <div className="flex justify-between items-center">
+                    <span className="w-1/2 text-right pr-4">Tax (None 0%)</span>
+                    <span className="font-mono text-right w-1/2">0.00</span>
+                  </div>
+                  <div className="flex justify-between items-center">
+                    <span className="w-1/2 text-right pr-4">Discount</span>
+                    <span className="font-mono text-right w-1/2">{discountNum > 0 ? `-${discountNum.toFixed(2)}` : '0.00'}</span>
+                  </div>
+                  {discountNum > 0 && data.discountRequestedBy && (
+                    <div className="flex justify-between items-center text-[10px]">
+                      <span className="w-1/2 text-right pr-4">Requested By</span>
+                      <span className="text-right w-1/2 font-medium">{data.discountRequestedBy}</span>
+                    </div>
+                  )}
+                  <div className="flex justify-between items-center font-bold">
+                    <span className="w-1/2 text-right pr-4 font-bold">Total</span>
+                    <span className="font-mono text-right w-1/2 font-bold">{effectiveDisplayTotal.toFixed(2)}</span>
+                  </div>
+                  <div className="flex justify-between items-center pt-0.5">
+                    <span className="w-1/2 text-right pr-4">Gratuity</span>
+                    <span className="font-mono text-right w-1/2">0.00</span>
+                  </div>
+                </div>
+
+                {/* Dashed line */}
+                <div className="border-t border-dashed border-black my-1.5" />
+
+                {/* Final Total */}
+                <div className="flex justify-between items-center text-xs font-bold text-black">
+                  <span className="w-1/2 text-right pr-4 text-sm font-bold">Final Total</span>
+                  <span className="font-mono text-right w-1/2 text-sm font-bold">{effectiveDisplayFinalTotal.toFixed(2)}</span>
+                </div>
+
+                {/* Dashed line */}
+                <div className="border-t border-dashed border-black my-1.5" />
+
+                {/* Signature */}
+                <div className="flex justify-between items-center text-xs text-black py-0.5">
+                  <span className="w-1/2 text-right pr-4">Signature</span>
+                  <span className="w-1/2 text-right border-b border-black inline-block h-3" />
+                </div>
+              </>
             )}
-
-            {/* Dashed line */}
-            <div className="border-t border-dashed border-black my-2.5" />
-
-            {/* Subtotal, Tax, Discount, Total, Gratuity */}
-            <div className="space-y-1 text-xs text-black">
-              <div className="flex justify-between items-center">
-                <span className="w-1/2 text-right pr-4">Sub total</span>
-                <span className="font-mono text-right w-1/2">{subtotalNum.toFixed(2)}</span>
-              </div>
-              <div className="flex justify-between items-center">
-                <span className="w-1/2 text-right pr-4">Tax (None 0%)</span>
-                <span className="font-mono text-right w-1/2">0.00</span>
-              </div>
-              <div className="flex justify-between items-center">
-                <span className="w-1/2 text-right pr-4">Discount</span>
-                <span className="font-mono text-right w-1/2">{discountNum > 0 ? `-${discountNum.toFixed(2)}` : '0.00'}</span>
-              </div>
-              {discountNum > 0 && data.discountRequestedBy && (
-                <div className="flex justify-between items-center text-[10px]">
-                  <span className="w-1/2 text-right pr-4">Requested By</span>
-                  <span className="text-right w-1/2 font-medium">{data.discountRequestedBy}</span>
-                </div>
-              )}
-              {discountNum > 0 && (
-                <div className="text-center text-[10px] pt-0.5 font-medium">
-                  * Discounted booking — Non-refundable *
-                </div>
-              )}
-              <div className="flex justify-between items-center font-bold">
-                <span className="w-1/2 text-right pr-4 font-bold">Total</span>
-                <span className="font-mono text-right w-1/2 font-bold">{totalNum.toFixed(2)}</span>
-              </div>
-              <div className="flex justify-between items-center pt-0.5">
-                <span className="w-1/2 text-right pr-4">Gratuity</span>
-                <span className="font-mono text-right w-1/2">0.00</span>
-              </div>
-            </div>
-
-            {/* Dashed line */}
-            <div className="border-t border-dashed border-black my-1.5" />
-
-            {/* Final Total */}
-            <div className="flex justify-between items-center text-xs font-bold text-black">
-              <span className="w-1/2 text-right pr-4 text-sm font-bold">Final Total</span>
-              <span className="font-mono text-right w-1/2 text-sm font-bold">{finalTotalNum.toFixed(2)}</span>
-            </div>
-
-            {/* Dashed line */}
-            <div className="border-t border-dashed border-black my-1.5" />
-
-            {/* Signature */}
-            <div className="flex justify-between items-center text-xs text-black py-0.5">
-              <span className="w-1/2 text-right pr-4">Signature</span>
-              <span className="w-1/2 text-right border-b border-black inline-block h-3" />
-            </div>
-
-            {/* Dashed line */}
-            <div className="border-t border-dashed border-black my-1.5" />
-
-            {/* Payment & Change */}
-            <div className="space-y-1 text-xs text-black">
-              <div className="flex justify-between items-center">
-                <span>{normalizedPaymentMethod}</span>
-                <span className="font-mono">{finalTotalNum.toFixed(2)}</span>
-              </div>
-              <div className="flex justify-between items-center">
-                <span>Change</span>
-                <span className="font-mono">0.00</span>
-              </div>
-            </div>
 
             {/* Dashed line */}
             <div className="border-t border-dashed border-black my-2" />

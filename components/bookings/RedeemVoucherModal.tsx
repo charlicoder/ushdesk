@@ -234,7 +234,7 @@ function normalizeArrType(t: unknown): string {
   if (s.includes('vip')) return 'vip_suite';
   if (s.includes('private')) return 'private_suite';
   if (s.includes('open')) return 'open_area';
-  if (s.includes('japanese')) return 'japanese_room';
+  if (s.includes('japanese') || s.includes('hair_detox') || s.includes('detox')) return 'japanese_room';
   if (s.includes('thai')) return 'thai_room';
   return s;
 }

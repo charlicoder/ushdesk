@@ -42,6 +42,10 @@ export interface MakePaymentModalProps {
   onBeforeNext?: () => Promise<{ targetId: string; targetNumber?: string | null } | boolean>;
   onPaymentSuccess?: (link: PaymentLink) => void;
   onSuccess?: () => void;
+  /** Allow splitting total amount across two payment methods (>= 5 KWD each). */
+  allowSplitPayment?: boolean;
+  /** Open directly with Split Payment toggled on (requires allowSplitPayment). */
+  initialSplitMode?: boolean;
 }
 
 interface PaymentProvider {
@@ -144,9 +148,94 @@ export function MakePaymentModal({
   onBeforeNext,
   onPaymentSuccess,
   onSuccess,
+  allowSplitPayment = false,
+  initialSplitMode = false,
 }: MakePaymentModalProps) {
   const isVoucher = targetType === 'voucher' || targetType === 'gift_voucher';
   const resolvedTargetType: PaymentLinkTarget = isVoucher ? 'gift_voucher' : 'booking';
+
+  const totalAmountNum = Math.max(0, parseFloat(String(amount ?? 0)) || 0);
+  const MIN_SPLIT_LEG = 5;
+  const canSplitPayment = Boolean(allowSplitPayment) && totalAmountNum >= MIN_SPLIT_LEG * 2;
+
+  // ── Split Payment (2 Methods) state ──
+  const [isSplitMode, setIsSplitMode] = useState(Boolean(initialSplitMode && canSplitPayment));
+  const [splitAmt1, setSplitAmt1] = useState<string>(() =>
+    totalAmountNum >= 10 ? (Math.floor((totalAmountNum / 2) * 1000) / 1000).toFixed(3) : ''
+  );
+  const [splitAmt2, setSplitAmt2] = useState<string>(() => {
+    if (totalAmountNum < 10) return '';
+    const a1 = Math.floor((totalAmountNum / 2) * 1000) / 1000;
+    return Math.max(0, totalAmountNum - a1).toFixed(3);
+  });
+  const [splitProv1, setSplitProv1] = useState<PaymentProvider>(
+    () => PROVIDERS.find((p) => p.id === 'knet_card') || PROVIDERS[0]
+  );
+  const [splitProv2, setSplitProv2] = useState<PaymentProvider>(
+    () => PROVIDERS.find((p) => p.id === 'myfatoorah') || PROVIDERS[1] || PROVIDERS[0]
+  );
+
+  type SplitLegState = {
+    status: 'idle' | 'pending_link' | 'paid';
+    refCode: string;
+    notes: string;
+    link: PaymentLink | null;
+    paymentNumber: string | null;
+    loading: boolean;
+    syncing: boolean;
+    error: string | null;
+    copied: boolean;
+    sendingSms: boolean;
+    smsSent: boolean;
+  };
+  const makeInitialLeg = (provId: string): SplitLegState => ({
+    status: 'idle',
+    refCode: provId === 'knet_card' ? generateKnetAuthCode() : '',
+    notes: '',
+    link: null,
+    paymentNumber: null,
+    loading: false,
+    syncing: false,
+    error: null,
+    copied: false,
+    sendingSms: false,
+    smsSent: false,
+  });
+  const [splitLegStates, setSplitLegStates] = useState<{ 1: SplitLegState; 2: SplitLegState }>({
+    1: makeInitialLeg('knet_card'),
+    2: makeInitialLeg('myfatoorah'),
+  });
+  const patchSplitLeg = (leg: 1 | 2, patch: Partial<SplitLegState>) =>
+    setSplitLegStates((prev) => ({ ...prev, [leg]: { ...prev[leg], ...patch } }));
+
+  const splitNum1 = parseFloat(splitAmt1) || 0;
+  const splitNum2 = parseFloat(splitAmt2) || 0;
+  const splitSumValid = Math.abs(splitNum1 + splitNum2 - totalAmountNum) <= 0.002;
+  const isSplitConfigValid =
+    splitNum1 >= MIN_SPLIT_LEG &&
+    splitNum2 >= MIN_SPLIT_LEG &&
+    splitSumValid;
+
+  const handleSplitAmt1Change = (raw: string) => {
+    setSplitAmt1(raw);
+    const n = parseFloat(raw);
+    if (!Number.isNaN(n) && n >= 0 && n <= totalAmountNum) {
+      setSplitAmt2(Math.max(0, totalAmountNum - n).toFixed(3));
+    }
+  };
+  const handleSplitAmt2Change = (raw: string) => {
+    setSplitAmt2(raw);
+    const n = parseFloat(raw);
+    if (!Number.isNaN(n) && n >= 0 && n <= totalAmountNum) {
+      setSplitAmt1(Math.max(0, totalAmountNum - n).toFixed(3));
+    }
+  };
+  const bothSplitLegsPaid = splitLegStates[1].status === 'paid' && splitLegStates[2].status === 'paid';
+  const splitPaidTotal =
+    (splitLegStates[1].status === 'paid' ? splitNum1 : 0) +
+    (splitLegStates[2].status === 'paid' ? splitNum2 : 0);
+  const splitRemainingTotal = Math.max(0, totalAmountNum - splitPaidTotal);
+  const splitCompletedNotifiedRef = React.useRef(false);
 
   const [step, setStep] = useState<1 | 2>(initialStep);
   const [selectedProvider, setSelectedProvider] = useState<PaymentProvider>(() => {
@@ -269,6 +358,85 @@ export function MakePaymentModal({
     };
   }, [isOpen, step, effectiveTargetId, resolvedTargetType, paymentLink, onPaymentSuccess, onSuccess]);
 
+  // Poll split payment links every 4s while in Step 2 split mode with any pending_link leg
+  useEffect(() => {
+    if (!isOpen || step !== 2 || !isSplitMode || !effectiveTargetId) return;
+    const hasOpenSplitLink =
+      splitLegStates[1].status === 'pending_link' || splitLegStates[2].status === 'pending_link';
+    if (!hasOpenSplitLink) return;
+    let cancelled = false;
+    const checkSplitLinks = () => {
+      paymentLinksApi
+        .list(resolvedTargetType, effectiveTargetId)
+        .then((links) => {
+          if (cancelled || !Array.isArray(links)) return;
+          ([1, 2] as const).forEach((leg) => {
+            const st = splitLegStates[leg];
+            if (st.status !== 'pending_link') return;
+            const lid = st.link?.id || st.link?.payment_id;
+            const match =
+              (lid ? links.find((l) => (l.id || l.payment_id) === lid) : null) ||
+              links.find((l) => l.split_leg === leg);
+            if (!match) return;
+            const nextSt = String(match.status || '').toLowerCase();
+            if (nextSt === 'paid' || nextSt === 'success') {
+              patchSplitLeg(leg, {
+                status: 'paid',
+                link: match,
+                paymentNumber: match.payment_number || st.paymentNumber,
+                error: null,
+              });
+            }
+          });
+        })
+        .catch(() => undefined);
+    };
+    const timer = window.setInterval(checkSplitLinks, 4000);
+    window.addEventListener('focus', checkSplitLinks);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', checkSplitLinks);
+    };
+  }, [isOpen, step, isSplitMode, effectiveTargetId, resolvedTargetType, splitLegStates]);
+
+  // Notify parent once both split legs are paid
+  useEffect(() => {
+    if (!isSplitMode || !bothSplitLegsPaid || splitCompletedNotifiedRef.current) return;
+    splitCompletedNotifiedRef.current = true;
+    const paidAtNow = nowWithTimezone();
+    onPaymentSuccess?.({
+      id: effectiveTargetId || 'split',
+      status: 'paid',
+      amount: totalAmountNum.toFixed(3),
+      currency: currency || 'KWD',
+      provider: `${splitProv1.name} + ${splitProv2.name}`,
+      payment_url: null,
+      invoice_id: invoiceId || null,
+      invoice_number: invoiceNumber || null,
+      amount_refunded: '0',
+      target_type: resolvedTargetType,
+      target_id: effectiveTargetId || null,
+      is_expired: false,
+      paid_at: paidAtNow,
+      expires_at: null,
+    });
+    onSuccess?.();
+  }, [
+    isSplitMode,
+    bothSplitLegsPaid,
+    effectiveTargetId,
+    totalAmountNum,
+    currency,
+    splitProv1.name,
+    splitProv2.name,
+    invoiceId,
+    invoiceNumber,
+    resolvedTargetType,
+    onPaymentSuccess,
+    onSuccess,
+  ]);
+
   if (!isOpen) return null;
 
   const handleContinueExistingLink = () => {
@@ -322,6 +490,131 @@ export function MakePaymentModal({
   const handleBack = () => {
     setStep(1);
     setError(null);
+  };
+
+  const handleConfirmSplitManualLeg = async (leg: 1 | 2) => {
+    const id = effectiveTargetId || targetId || (isVoucher ? voucherId : bookingId);
+    if (!id) {
+      patchSplitLeg(leg, { error: `${isVoucher ? 'Voucher' : 'Booking'} ID is missing.` });
+      return;
+    }
+    const prov = leg === 1 ? splitProv1 : splitProv2;
+    const legAmt = leg === 1 ? splitNum1 : splitNum2;
+    const st = splitLegStates[leg];
+    const isBoubyan = prov.id === 'boubyan_link';
+    const ref = st.refCode.trim() || (!isBoubyan ? generateKnetAuthCode() : '');
+    if (isBoubyan && !ref) {
+      patchSplitLeg(leg, { error: 'Please enter a Boubyan Link reference number.' });
+      return;
+    }
+    patchSplitLeg(leg, { loading: true, error: null });
+    try {
+      const res = await paymentLinksApi.confirmSplitLeg({
+        target_type: resolvedTargetType,
+        target_id: id,
+        split_leg: leg,
+        amount: legAmt.toFixed(3),
+        provider: isBoubyan ? 'boubyan' : 'knet_pos',
+        payment_method: isBoubyan ? 'boubyan_link' : 'knet_card',
+        payment_gateway: isBoubyan ? 'Other' : 'KNET',
+        reference_id: ref,
+        transaction_id: ref,
+        notes: st.notes.trim() || `Split payment #${leg} via ${prov.name}`,
+        invoice_id: invoiceId || null,
+        invoice_number: invoiceNumber || null,
+        paid_at: nowWithTimezone(),
+      });
+      patchSplitLeg(leg, {
+        status: 'paid',
+        paymentNumber: res.payment_number || null,
+        refCode: ref,
+        error: null,
+      });
+    } catch (err) {
+      patchSplitLeg(leg, {
+        error: err instanceof Error ? err.message : `Failed to confirm Payment ${leg}`,
+      });
+    } finally {
+      patchSplitLeg(leg, { loading: false });
+    }
+  };
+
+  const handleCreateSplitLinkLeg = async (leg: 1 | 2) => {
+    const id = effectiveTargetId || targetId || (isVoucher ? voucherId : bookingId);
+    if (!id) {
+      patchSplitLeg(leg, { error: `${isVoucher ? 'Voucher' : 'Booking'} ID is missing.` });
+      return;
+    }
+    const prov = leg === 1 ? splitProv1 : splitProv2;
+    const legAmt = leg === 1 ? splitNum1 : splitNum2;
+    patchSplitLeg(leg, { loading: true, error: null });
+    try {
+      const gw = prov.gatewayKey === 'knet' ? 'myfatoorah' : prov.gatewayKey;
+      const link = await paymentLinksApi.create(resolvedTargetType, id, {
+        gateway: gw,
+        amount: legAmt.toFixed(3),
+        invoice_id: invoiceId || undefined,
+        invoice_number: invoiceNumber || undefined,
+        split_leg: leg,
+      });
+      const st = String(link.status || '').toLowerCase();
+      patchSplitLeg(leg, {
+        link,
+        status: st === 'paid' || st === 'success' ? 'paid' : 'pending_link',
+        paymentNumber: link.payment_number || null,
+        error: null,
+      });
+    } catch (err) {
+      patchSplitLeg(leg, {
+        error: err instanceof Error ? err.message : `Failed to create payment link for Payment ${leg}`,
+      });
+    } finally {
+      patchSplitLeg(leg, { loading: false });
+    }
+  };
+
+  const handleSyncSplitLinkLeg = async (leg: 1 | 2) => {
+    const st = splitLegStates[leg];
+    const linkId = st.link?.id || st.link?.payment_id;
+    if (!linkId) return;
+    patchSplitLeg(leg, { syncing: true, error: null });
+    try {
+      const updated = await paymentLinksApi.sync(linkId);
+      const nextSt = String(updated.status || '').toLowerCase();
+      patchSplitLeg(leg, {
+        link: updated,
+        status: nextSt === 'paid' || nextSt === 'success' ? 'paid' : 'pending_link',
+        paymentNumber: updated.payment_number || st.paymentNumber,
+      });
+    } catch (err) {
+      patchSplitLeg(leg, { error: err instanceof Error ? err.message : 'Failed to sync status' });
+    } finally {
+      patchSplitLeg(leg, { syncing: false });
+    }
+  };
+
+  const handleSendSplitSms = async (leg: 1 | 2) => {
+    const st = splitLegStates[leg];
+    const url = st.link?.payment_url;
+    const phone = customerPhone?.trim();
+    if (!url || !phone) {
+      patchSplitLeg(leg, { error: !phone ? 'Customer phone number is required to send SMS.' : 'Payment link not generated yet.' });
+      return;
+    }
+    const legAmt = (leg === 1 ? splitNum1 : splitNum2).toFixed(3);
+    patchSplitLeg(leg, { sendingSms: true, error: null });
+    try {
+      const smsBody = isVoucher
+        ? `USHSPA: مرحباً${customerName ? ` ${customerName}` : ''}، يرجى استكمال دفع قسيمة الهدايا (الدفعة ${leg}) بمبلغ ${legAmt} ${currency} عبر هذا الرابط: ${url}`
+        : `USHSPA: مرحباً${customerName ? ` ${customerName}` : ''}، يرجى استكمال دفع حجزك (الدفعة ${leg}) بمبلغ ${legAmt} ${currency} عبر هذا الرابط: ${url}`;
+      await sendPaymentLinkSms({ phone_number: phone, content: smsBody, language: 'ar' });
+      patchSplitLeg(leg, { smsSent: true });
+      setTimeout(() => patchSplitLeg(leg, { smsSent: false }), 3500);
+    } catch (err) {
+      patchSplitLeg(leg, { error: err instanceof Error ? err.message : 'Failed to send SMS' });
+    } finally {
+      patchSplitLeg(leg, { sendingSms: false });
+    }
   };
 
   const handleCreatePaymentLink = async () => {
@@ -776,6 +1069,142 @@ export function MakePaymentModal({
           {/* STEP 1: Select Payment Provider */}
           {step === 1 && (
             <div className="space-y-4">
+              {canSplitPayment && !activeLink && (
+                <div className="rounded-2xl border border-primary/25 bg-primary/5 p-3.5 flex items-center justify-between gap-3">
+                  <div>
+                    <p className="text-xs font-bold text-foreground">Split Payment (2 Methods)</p>
+                    <p className="text-[11px] text-muted-foreground">
+                      Split {totalAmountNum.toFixed(3)} {currency} across two payment providers (min {MIN_SPLIT_LEG.toFixed(3)} {currency} each)
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={isSplitMode}
+                    onClick={() => {
+                      const next = !isSplitMode;
+                      setIsSplitMode(next);
+                      setError(null);
+                      if (next && (!splitAmt1 || !splitAmt2)) {
+                        const a1 = Math.floor((totalAmountNum / 2) * 1000) / 1000;
+                        setSplitAmt1(a1.toFixed(3));
+                        setSplitAmt2(Math.max(0, totalAmountNum - a1).toFixed(3));
+                      }
+                    }}
+                    className={cn(
+                      'relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors',
+                      isSplitMode ? 'bg-primary' : 'bg-muted-foreground/30'
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition',
+                        isSplitMode ? 'translate-x-5' : 'translate-x-0'
+                      )}
+                    />
+                  </button>
+                </div>
+              )}
+
+              {isSplitMode ? (
+                <div className="space-y-3.5">
+                  {/* Split Amounts */}
+                  <div className="rounded-2xl border border-border/60 bg-muted/20 p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-foreground">Split Amounts ({currency})</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const a1 = Math.floor((totalAmountNum / 2) * 1000) / 1000;
+                          setSplitAmt1(a1.toFixed(3));
+                          setSplitAmt2(Math.max(0, totalAmountNum - a1).toFixed(3));
+                        }}
+                        className="text-[11px] font-bold text-primary hover:underline cursor-pointer"
+                      >
+                        Split 50 / 50
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-semibold text-muted-foreground">Payment 1 Amount</label>
+                        <input
+                          type="number"
+                          step="0.5"
+                          min={MIN_SPLIT_LEG}
+                          max={Math.max(MIN_SPLIT_LEG, totalAmountNum - MIN_SPLIT_LEG)}
+                          value={splitAmt1}
+                          onChange={(e) => handleSplitAmt1Change(e.target.value)}
+                          className="w-full rounded-xl border border-border/70 bg-background px-3 py-2 text-sm font-bold font-mono focus:outline-none focus:ring-2 focus:ring-primary/30"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-semibold text-muted-foreground">Payment 2 Amount</label>
+                        <input
+                          type="number"
+                          step="0.5"
+                          min={MIN_SPLIT_LEG}
+                          max={Math.max(MIN_SPLIT_LEG, totalAmountNum - MIN_SPLIT_LEG)}
+                          value={splitAmt2}
+                          onChange={(e) => handleSplitAmt2Change(e.target.value)}
+                          className="w-full rounded-xl border border-border/70 bg-background px-3 py-2 text-sm font-bold font-mono focus:outline-none focus:ring-2 focus:ring-primary/30"
+                        />
+                      </div>
+                    </div>
+                    {!isSplitConfigValid && (
+                      <p className="text-[11px] font-semibold text-destructive flex items-center gap-1">
+                        <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                        Each payment must be at least {MIN_SPLIT_LEG.toFixed(3)} {currency} and both must total {totalAmountNum.toFixed(3)} {currency}.
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Two Provider Selectors */}
+                  {([1, 2] as const).map((leg) => {
+                    const selectedProv = leg === 1 ? splitProv1 : splitProv2;
+                    const setProv = leg === 1 ? setSplitProv1 : setSplitProv2;
+                    const legAmt = leg === 1 ? splitNum1 : splitNum2;
+                    return (
+                      <div key={leg} className="rounded-2xl border border-border/60 bg-card p-3.5 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-bold text-foreground">
+                            Method {leg} Provider <span className="text-destructive">*</span>
+                          </span>
+                          <span className="text-xs font-black font-mono text-primary">
+                            {legAmt.toFixed(3)} {currency}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2">
+                          {PROVIDERS.filter((p) => !p.inactive).map((p) => {
+                            const active = selectedProv.id === p.id;
+                            return (
+                              <button
+                                key={p.id}
+                                type="button"
+                                onClick={() => {
+                                  setProv(p);
+                                  patchSplitLeg(leg, {
+                                    refCode: p.id === 'knet_card' ? generateKnetAuthCode() : '',
+                                    error: null,
+                                  });
+                                }}
+                                className={cn(
+                                  'flex items-center justify-between gap-2 rounded-xl border-2 px-3 py-2 text-left text-xs font-bold transition cursor-pointer',
+                                  active
+                                    ? 'border-primary bg-primary/5 text-primary'
+                                    : 'border-border/60 bg-background text-foreground hover:bg-muted/30'
+                                )}
+                              >
+                                <span className="truncate">{p.name}</span>
+                                {active && <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-primary" />}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
               <div>
                 <label className="text-xs font-bold text-foreground block mb-2">
                   Select Payment Provider <span className="text-destructive">*</span>
@@ -871,6 +1300,7 @@ export function MakePaymentModal({
                   })}
                 </div>
               </div>
+              )}
 
               <div className="pt-2 flex items-center justify-between">
                 <button
@@ -883,7 +1313,7 @@ export function MakePaymentModal({
                 <button
                   type="button"
                   onClick={handleNext}
-                  disabled={loading || Boolean(activeLink)}
+                  disabled={loading || Boolean(activeLink) || (isSplitMode && !isSplitConfigValid)}
                   className="inline-flex items-center gap-2 rounded-xl bg-primary px-5 py-2.5 text-xs font-bold text-white shadow hover:bg-primary/90 transition cursor-pointer disabled:opacity-60"
                 >
                   {loading ? (
@@ -903,7 +1333,233 @@ export function MakePaymentModal({
           )}
 
           {/* STEP 2: Make Payment Now */}
-          {step === 2 && (
+          {step === 2 && isSplitMode && (
+            <div className="space-y-4">
+              {/* Split Progress Summary */}
+              <div className="rounded-2xl border border-border/60 bg-muted/25 p-3.5 space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-bold text-foreground">
+                    Split Payment Progress ({(splitLegStates[1].status === 'paid' ? 1 : 0) + (splitLegStates[2].status === 'paid' ? 1 : 0)}/2 Paid)
+                  </span>
+                  {!splitLegStates[1].link && !splitLegStates[2].link && splitPaidTotal === 0 && (
+                    <button
+                      type="button"
+                      onClick={handleBack}
+                      className="text-[11px] font-bold text-primary hover:underline cursor-pointer"
+                    >
+                      Edit Split
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-2 text-xs">
+                  <div className="rounded-xl bg-card border border-border/50 px-3 py-2">
+                    <span className="text-[10px] uppercase font-bold text-muted-foreground block">Paid</span>
+                    <span className="font-black font-mono text-emerald-600">{splitPaidTotal.toFixed(3)} {currency}</span>
+                  </div>
+                  <div className="rounded-xl bg-card border border-border/50 px-3 py-2">
+                    <span className="text-[10px] uppercase font-bold text-muted-foreground block">Remaining</span>
+                    <span className="font-black font-mono text-amber-600">{splitRemainingTotal.toFixed(3)} {currency}</span>
+                  </div>
+                </div>
+              </div>
+
+              {bothSplitLegsPaid && (
+                <div className="rounded-2xl border border-emerald-300/50 bg-emerald-50/70 dark:bg-emerald-950/30 p-4 text-center space-y-2">
+                  <CheckCircle2 className="h-8 w-8 mx-auto text-emerald-600" />
+                  <p className="text-sm font-black text-emerald-700 dark:text-emerald-300">
+                    Split Payment Completed!
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    Both payments ({splitNum1.toFixed(3)} + {splitNum2.toFixed(3)} {currency}) have been settled.
+                  </p>
+                </div>
+              )}
+
+              {([1, 2] as const).map((leg) => {
+                const prov = leg === 1 ? splitProv1 : splitProv2;
+                const legAmt = leg === 1 ? splitNum1 : splitNum2;
+                const st = splitLegStates[leg];
+                const isManual = prov.id === 'knet_card' || prov.id === 'boubyan_link';
+                const isPaidLeg = st.status === 'paid';
+                const shareMsg = st.link?.payment_url
+                  ? `Hello${customerName ? ` ${customerName}` : ''}, please complete Payment ${leg} (${legAmt.toFixed(3)} ${currency}) using this link: ${st.link.payment_url}`
+                  : '';
+
+                return (
+                  <div
+                    key={leg}
+                    className={cn(
+                      'rounded-2xl border-2 p-3.5 space-y-3',
+                      isPaidLeg
+                        ? 'border-emerald-400/50 bg-emerald-50/40 dark:bg-emerald-950/20'
+                        : 'border-border/60 bg-card'
+                    )}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="grid h-6 w-6 place-items-center rounded-lg bg-primary/10 text-xs font-black text-primary">
+                          {leg}
+                        </span>
+                        <div>
+                          <p className="text-xs font-bold text-foreground">
+                            Payment {leg} · {prov.name}
+                          </p>
+                          <p className="text-[11px] font-black font-mono text-primary">
+                            {legAmt.toFixed(3)} {currency}
+                          </p>
+                        </div>
+                      </div>
+                      <span
+                        className={cn(
+                          'rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase',
+                          isPaidLeg
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            : st.status === 'pending_link'
+                            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                            : 'bg-muted text-muted-foreground'
+                        )}
+                      >
+                        {isPaidLeg ? 'Paid' : st.status === 'pending_link' ? 'Link Sent' : 'Pending'}
+                      </span>
+                    </div>
+
+                    {isPaidLeg ? (
+                      <div className="flex items-center justify-between rounded-xl bg-background/80 border border-emerald-500/20 px-3 py-2 text-xs">
+                        <span className="text-emerald-700 dark:text-emerald-300 font-semibold flex items-center gap-1.5">
+                          <CheckCircle2 className="h-3.5 w-3.5" /> Settled
+                        </span>
+                        <span className="font-mono font-bold text-foreground">
+                          {st.paymentNumber || st.refCode || 'Confirmed'}
+                        </span>
+                      </div>
+                    ) : isManual ? (
+                      <div className="space-y-2.5">
+                        <input
+                          type="text"
+                          value={st.refCode}
+                          onChange={(e) => patchSplitLeg(leg, { refCode: e.target.value })}
+                          placeholder={prov.id === 'boubyan_link' ? 'Enter Boubyan Link reference (required)' : 'KNET Auth / Ref Code'}
+                          className="w-full rounded-xl border border-border/70 bg-background px-3 py-2 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-primary/30"
+                        />
+                        <input
+                          type="text"
+                          value={st.notes}
+                          onChange={(e) => patchSplitLeg(leg, { notes: e.target.value })}
+                          placeholder="Notes (optional)"
+                          className="w-full rounded-xl border border-border/70 bg-background px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-primary/30"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleConfirmSplitManualLeg(leg)}
+                          disabled={st.loading}
+                          className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700 transition cursor-pointer disabled:opacity-60"
+                        >
+                          {st.loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+                          <span>Confirm {prov.name} ({legAmt.toFixed(3)} {currency})</span>
+                        </button>
+                      </div>
+                    ) : !st.link ? (
+                      <button
+                        type="button"
+                        onClick={() => handleCreateSplitLinkLeg(leg)}
+                        disabled={st.loading}
+                        className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-primary px-4 py-2.5 text-xs font-bold text-white hover:bg-primary/90 transition cursor-pointer disabled:opacity-60"
+                      >
+                        {st.loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Link2 className="h-3.5 w-3.5" />}
+                        <span>Create {prov.name} Link ({legAmt.toFixed(3)} {currency})</span>
+                      </button>
+                    ) : (
+                      <div className="space-y-2.5">
+                        {st.link.payment_url && (
+                          <div className="flex items-center gap-3 rounded-xl border border-border/50 bg-muted/20 p-2.5">
+                            <div className="p-1.5 bg-white rounded-lg border border-border/50 shrink-0">
+                              <QRCodeSVG value={st.link.payment_url} size={56} level="M" includeMargin={false} />
+                            </div>
+                            <div className="min-w-0 flex-1 space-y-1.5">
+                              <p className="text-[11px] font-mono text-muted-foreground truncate">{st.link.payment_url}</p>
+                              <div className="flex flex-wrap gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    navigator.clipboard.writeText(st.link!.payment_url!);
+                                    patchSplitLeg(leg, { copied: true });
+                                    setTimeout(() => patchSplitLeg(leg, { copied: false }), 2000);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-border/60 bg-background px-2 py-1 text-[10px] font-bold hover:bg-muted cursor-pointer"
+                                >
+                                  <Copy className="h-3 w-3" /> {st.copied ? 'Copied' : 'Copy'}
+                                </button>
+                                <a
+                                  href={st.link.payment_url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 rounded-lg border border-border/60 bg-background px-2 py-1 text-[10px] font-bold hover:bg-muted"
+                                >
+                                  <ExternalLink className="h-3 w-3" /> Open
+                                </a>
+                                {customerPhone && (
+                                  <>
+                                    <a
+                                      href={whatsappShareUrl(customerPhone, shareMsg)}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-600/10 text-emerald-700 px-2 py-1 text-[10px] font-bold hover:bg-emerald-600/20"
+                                    >
+                                      <MessageCircle className="h-3 w-3" /> WhatsApp
+                                    </a>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSendSplitSms(leg)}
+                                      disabled={st.sendingSms}
+                                      className="inline-flex items-center gap-1 rounded-lg bg-sky-600/10 text-sky-700 px-2 py-1 text-[10px] font-bold hover:bg-sky-600/20 cursor-pointer disabled:opacity-60"
+                                    >
+                                      <MessageSquare className="h-3 w-3" /> {st.smsSent ? 'Sent!' : st.sendingSms ? 'Sending...' : 'SMS'}
+                                    </button>
+                                  </>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => handleSyncSplitLinkLeg(leg)}
+                                  disabled={st.syncing}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-primary/40 text-primary px-2 py-1 text-[10px] font-bold hover:bg-primary/10 cursor-pointer disabled:opacity-60"
+                                >
+                                  <RefreshCw className={cn('h-3 w-3', st.syncing && 'animate-spin')} /> Sync
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {st.error && (
+                      <p className="text-[11px] font-semibold text-destructive flex items-center gap-1">
+                        <AlertCircle className="h-3.5 w-3.5 shrink-0" /> {st.error}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+
+              <div className="pt-1 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={handleDone}
+                  className={cn(
+                    'rounded-xl px-5 py-2.5 text-xs font-bold transition cursor-pointer',
+                    bothSplitLegsPaid
+                      ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                      : 'border border-border/60 bg-muted/40 text-foreground hover:bg-muted'
+                  )}
+                >
+                  {bothSplitLegsPaid ? 'Done' : 'Close (Complete Remaining Later)'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* STEP 2: Make Payment Now (Single Payment) */}
+          {step === 2 && !isSplitMode && (
             <div className="space-y-4">
               <div className="flex items-center justify-between rounded-xl bg-muted/30 px-3.5 py-2 border border-border/50 text-xs">
                 <div className="flex items-center gap-2">

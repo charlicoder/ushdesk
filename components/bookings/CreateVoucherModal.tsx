@@ -3492,6 +3492,7 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
           targetLabel="Voucher No:"
           amount={totalPrice.toFixed(3)}
           currency={currency}
+          allowSplitPayment={true}
           customerName={resolvedSenderName || recipientName.trim()}
           customerPhone={computedSenderPhone || computedRecipientPhone}
           onBeforeNext={handleCreateVoucherForPaymentLink}

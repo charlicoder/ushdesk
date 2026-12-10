@@ -9,7 +9,7 @@ import {
   ChevronLeft, ChevronRight, X, ExternalLink, Hash, Home,
   History, Info, UserCheck, Copy, Check, Plus, Banknote, Printer, Loader2,
   FileText, Receipt, Eye, ShieldCheck, ArrowRight, UserX, UserCog, QrCode, RotateCcw, Heart, Tag,
-  Trash2, Pencil, Lock, MessageSquare, Send, Building, Sparkles, Package,
+  Trash2, Pencil, Lock, MessageCircle, MessageSquare, Send, Building, Sparkles, Package,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { cn } from '@/lib/utils';
@@ -28,7 +28,7 @@ import { BookingCancellationModal } from '@/components/bookings/BookingCancellat
 import { PaymentReferenceModal, type PaymentReferenceData, type PaymentProviderOption } from '@/components/bookings/PaymentReferenceModal';
 import { MakePaymentModal } from '@/components/bookings/MakePaymentModal';
 import { feedbackApi, type FeedbackLink, feedbackShareText } from '@/lib/feedback';
-import { sendPaymentLinkSms, paymentLinksApi, type PaymentLink } from '@/lib/paymentLinks';
+import { sendPaymentLinkSms, whatsappShareUrl, paymentLinksApi, type PaymentLink } from '@/lib/paymentLinks';
 import { allocateProportionalDiscount } from '@/lib/discount';
 
 // ── Types ──────────────────────────────────────────────────────────────────────
@@ -598,6 +598,7 @@ function PaymentProviderModal({
   onSelect,
   onClose,
   onContinue,
+  onSplitPayment,
 }: {
   booking: Booking;
   totalAmount?: number;
@@ -609,6 +610,7 @@ function PaymentProviderModal({
   onSelect: (p: ProviderId) => void;
   onClose: () => void;
   onContinue: () => void | Promise<void>;
+  onSplitPayment?: () => void;
 }) {
   const [confirmingChange, setConfirmingChange] = useState(false);
   const selectedProvider = PAYMENT_PROVIDERS.find((p) => p.id === selected) || PAYMENT_PROVIDERS[0];
@@ -703,6 +705,22 @@ function PaymentProviderModal({
               );
             })}
           </div>
+
+          {onSplitPayment && Number(totalAmount ?? 0) >= 10 && (
+            <button
+              type="button"
+              onClick={onSplitPayment}
+              className="mt-3 w-full flex items-center justify-between gap-3 rounded-2xl border-2 border-dashed border-primary/40 bg-primary/5 px-4 py-3 text-left transition hover:bg-primary/10 hover:border-primary/70 cursor-pointer"
+            >
+              <div>
+                <p className="text-xs font-bold text-primary">Split Payment (2 Methods)</p>
+                <p className="text-[11px] text-muted-foreground mt-0.5">
+                  Split {Number(totalAmount ?? 0).toFixed(3)} {currency} across two payment providers (min 5.000 {currency} each)
+                </p>
+              </div>
+              <ArrowRight className="h-4 w-4 text-primary shrink-0" />
+            </button>
+          )}
 
           {/* Confirmation notice when switching away from existing payment method */}
           {confirmingChange && isChangingMethod && existingProvider && (
@@ -907,6 +925,7 @@ function BookingDetailPopupContent({
   } | null>(null);
   const [showPaymentRefModal, setShowPaymentRefModal] = useState(false);
   const [showMakePaymentModal, setShowMakePaymentModal] = useState(false);
+  const [openMakePaymentInSplit, setOpenMakePaymentInSplit] = useState(false);
   const [selectedProviderId, setSelectedProviderId] = useState<ProviderId>('knet');
   const [changingPaymentProvider, setChangingPaymentProvider] = useState(false);
   const [paymentLinks, setPaymentLinks] = useState<PaymentLink[]>([]);
@@ -4271,6 +4290,15 @@ function BookingDetailPopupContent({
               setShowPaymentModal(false);
               setActiveSupplementaryInvoice(null);
             }}
+            onSplitPayment={
+              !activeSupplementaryInvoice && computedTotal >= 10
+                ? () => {
+                    setShowPaymentModal(false);
+                    setOpenMakePaymentInSplit(true);
+                    setShowMakePaymentModal(true);
+                  }
+                : undefined
+            }
             onContinue={async () => {
               setPaymentError(null);
               const isSwitching = Boolean(existingProv && existingProv !== selectedProviderId);
@@ -4306,10 +4334,13 @@ function BookingDetailPopupContent({
       {showMakePaymentModal && (
         <MakePaymentModal
           isOpen={showMakePaymentModal}
-          initialStep={2}
+          initialStep={openMakePaymentInSplit ? 1 : 2}
+          allowSplitPayment={!activeSupplementaryInvoice}
+          initialSplitMode={openMakePaymentInSplit}
           initialProviderId={selectedProviderId === 'deema' ? 'deema' : 'myfatoorah'}
           onClose={() => {
             setShowMakePaymentModal(false);
+            setOpenMakePaymentInSplit(false);
             setActiveSupplementaryInvoice(null);
           }}
           bookingId={booking.id}
@@ -5706,257 +5737,15 @@ function BookingDetailPopupContent({
                   </div>
                 )}
 
-                {/* 1. Official Invoice Card */}
+                {/* 1. Description & Billing Summary Card */}
                 <div className={cn(
                   'rounded-2xl border p-5 sm:p-6 transition shadow-xs space-y-4',
                   isCompleted
                     ? 'border-[#B8A394] bg-white/40'
                     : 'border-violet-200/60 dark:border-violet-800/40 bg-gradient-to-br from-violet-50/40 via-card to-card dark:from-violet-950/20'
                 )}>
-                  {/* Tabular Invoices & Payments Records */}
-                  {(() => {
-                    const rawList: any[] =
-                      Array.isArray((detail as any)?.invoices) && (detail as any).invoices.length > 0
-                        ? ((detail as any).invoices as any[])
-                        : [
-                            ...(invoiceNumber || paymentNumber
-                              ? [
-                                  {
-                                    invoice_id: (invoiceRecord?.id ? String(invoiceRecord.id) : null) || (detail as any)?.invoice_id || null,
-                                    invoice_number: invoiceNumber || null,
-                                    invoice_role:
-                                      (detail as any)?.voucher_id || (booking as any)?.voucher_id
-                                        ? 'voucher_redemption'
-                                        : 'standard',
-                                    amount: computedTotal,
-                                    currency,
-                                    status:
-                                      isPaid || booking.is_paid || rawPaymentStatus === 'success' || rawPaymentStatus === 'paid'
-                                        ? 'paid'
-                                        : rawPaymentStatus || 'pending',
-                                    payment_id: (detail as any)?.payment_id || null,
-                                    payment_number: paymentNumber || null,
-                                    payment_status: rawPaymentStatus || booking.payment_status || 'pending',
-                                    payment_method: (detail as any)?.payment_method || booking.payment_method || null,
-                                    payment_provider: (detail as any)?.payment_provider || (booking as any)?.payment_provider || null,
-                                    transaction_id: transactionId || null,
-                                    receipt_image: receiptImg || null,
-                                    paid_at: (detail?.payment_data as any)?.paid_at || null,
-                                  },
-                                ]
-                              : []),
-                            ...(Array.isArray((detail?.payment_data as any)?.supplementary_invoices)
-                              ? ((detail?.payment_data as any).supplementary_invoices as any[])
-                              : []),
-                          ];
-
-                    if (rawList.length === 0) return null;
-                    const sumAmount = rawList.reduce((acc, r) => acc + (Number(r.amount || 0) || 0), 0);
-
-                    return (
-                      <div className="mt-3 overflow-hidden rounded-xl border border-border/60 bg-card shadow-xs">
-                        <div className="overflow-x-auto">
-                          <table className="w-full text-left text-xs">
-                            <thead className="border-b border-border/50 bg-muted/40 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
-                              <tr>
-                                <th className="px-3.5 py-2.5">Invoice Number</th>
-                                <th className="px-3.5 py-2.5">Payment Number</th>
-                                <th className="px-3.5 py-2.5 text-right">Amount</th>
-                                <th className="px-3.5 py-2.5 text-right">Status</th>
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y divide-border/40">
-                              {rawList.map((row: any, rIdx: number) => {
-                                const rowInvNum = String(row.invoice_number || '').trim();
-                                const rowPmtNum = String(row.payment_number || '').trim();
-                                const rowAmt = Number(row.amount || 0) || 0;
-                                const rowCurr = String(row.currency || currency || 'KWD');
-                                const rowStatusRaw = String(row.status || row.payment_status || 'pending').toLowerCase();
-                                const rowPaid = ['paid', 'success'].includes(rowStatusRaw);
-                                const rowRefunded = rowStatusRaw.includes('refund');
-                                const roleLabel =
-                                  row.invoice_role === 'additional_service' || row.charge_id
-                                    ? 'Additional Charges'
-                                    : row.invoice_role === 'voucher_redemption'
-                                    ? 'Voucher Redemption'
-                                    : 'Primary Booking';
-                                const isPrimaryRow = Boolean(rowInvNum && invoiceNumber && rowInvNum === invoiceNumber);
-
-                                return (
-                                  <tr key={row.invoice_id || row.payment_id || rIdx} className="hover:bg-muted/20 transition">
-                                    <td className="px-3.5 py-2.5 align-middle">
-                                      <div className="flex flex-col gap-0.5">
-                                        {rowInvNum ? (
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              setSelectedInvoicePopup({
-                                                invoiceNumber: rowInvNum,
-                                                invoiceRecord: isPrimaryRow ? invoiceRecord : null,
-                                                paymentNumber: rowPmtNum || null,
-                                                amount: rowAmt,
-                                                status: rowPaid ? 'paid' : rowStatusRaw,
-                                                paymentMethod: row.payment_method || null,
-                                                paymentProvider: row.payment_provider || null,
-                                                transactionId: row.transaction_id || null,
-                                                paidAt: row.paid_at || null,
-                                              });
-                                              setShowInvoiceModal(true);
-                                            }}
-                                            className="inline-flex items-center gap-1.5 font-mono font-bold text-violet-700 dark:text-violet-300 hover:underline cursor-pointer text-left"
-                                            title="View invoice details"
-                                          >
-                                            <span>{rowInvNum}</span>
-                                            <Eye className="h-3.5 w-3.5 shrink-0 opacity-75" />
-                                          </button>
-                                        ) : (
-                                          <span className="font-mono text-muted-foreground">Pending</span>
-                                        )}
-                                        <span className="text-[10px] text-muted-foreground">
-                                          {roleLabel}
-                                          {row.notes ? ` · ${row.notes}` : ''}
-                                        </span>
-                                      </div>
-                                    </td>
-
-                                    <td className="px-3.5 py-2.5 align-middle">
-                                      {rowPmtNum ? (
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            setSelectedPaymentPopup({
-                                              paymentId: row.payment_id || null,
-                                              paymentNumber: rowPmtNum,
-                                              invoiceNumber: rowInvNum || null,
-                                              amount: rowAmt,
-                                              currency: rowCurr,
-                                              status: rowPaid ? 'paid' : rowStatusRaw,
-                                              paymentMethod: row.payment_method || null,
-                                              paymentProvider: row.payment_provider || null,
-                                              transactionId: row.transaction_id || null,
-                                              receiptImage: row.receipt_image || null,
-                                              paidAt: row.paid_at || null,
-                                              createdAt: row.created_at || null,
-                                              notes: row.notes || null,
-                                              roleLabel,
-                                              settledFromVoucherInvoice: row.settled_from_voucher_invoice || null,
-                                              settledFromVoucherPayment: row.settled_from_voucher_payment || null,
-                                              items: Array.isArray(row.items) ? row.items : null,
-                                            })
-                                          }
-                                          className="inline-flex items-center gap-1.5 font-mono font-bold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer text-left"
-                                          title="View payment details"
-                                        >
-                                          <span>{rowPmtNum}</span>
-                                          <Eye className="h-3.5 w-3.5 shrink-0 opacity-75" />
-                                        </button>
-                                      ) : (
-                                        <span className="text-muted-foreground">—</span>
-                                      )}
-                                    </td>
-
-                                    <td className="px-3.5 py-2.5 align-middle text-right font-mono font-extrabold text-foreground whitespace-nowrap">
-                                      {rowAmt.toFixed(3)} {rowCurr}
-                                    </td>
-
-                                    <td className="px-3.5 py-2.5 align-middle text-right whitespace-nowrap">
-                                      <div className="inline-flex items-center justify-end gap-2">
-                                        <span
-                                          className={cn(
-                                            'inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase',
-                                            rowRefunded
-                                              ? 'bg-purple-500/15 text-purple-700 dark:text-purple-300'
-                                              : rowPaid
-                                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
-                                              : 'bg-amber-500/15 text-amber-700 dark:text-amber-400',
-                                          )}
-                                        >
-                                          {rowPaid ? <CheckCircle2 className="h-3 w-3" /> : <Clock className="h-3 w-3" />}
-                                          {rowRefunded ? 'Refunded' : rowPaid ? 'Paid' : 'Pending'}
-                                        </span>
-
-                                        {!rowPaid && !rowRefunded && row.payment_id && hasPaymentPermission && (
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              if (row.invoice_role === 'additional_service' || row.charge_id) {
-                                                setActiveSupplementaryInvoice({
-                                                  invoice_id: row.invoice_id ?? null,
-                                                  invoice_number: row.invoice_number ?? null,
-                                                  payment_id: String(row.payment_id),
-                                                  payment_number: row.payment_number ?? null,
-                                                  amount: rowAmt,
-                                                  notes: row.notes ?? null,
-                                                });
-                                              } else {
-                                                setActiveSupplementaryInvoice(null);
-                                              }
-                                              setPaymentError(null);
-                                              setShowPaymentModal(true);
-                                            }}
-                                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1 text-[11px] font-bold text-white transition cursor-pointer"
-                                          >
-                                            <CreditCard className="h-3 w-3" />
-                                            Make Payment
-                                          </button>
-                                        )}
-                                      </div>
-                                    </td>
-                                  </tr>
-                                );
-                              })}
-                            </tbody>
-                            {rawList.length > 1 && (
-                              <tfoot className="border-t border-border/60 bg-muted/30 text-xs font-extrabold">
-                                <tr>
-                                  <td colSpan={2} className="px-3.5 py-2 text-muted-foreground uppercase text-[10px] tracking-wider">
-                                    Total ({rawList.length} invoices)
-                                  </td>
-                                  <td className="px-3.5 py-2 text-right font-mono text-foreground whitespace-nowrap">
-                                    {sumAmount.toFixed(3)} {currency}
-                                  </td>
-                                  <td />
-                                </tr>
-                              </tfoot>
-                            )}
-                          </table>
-                        </div>
-                      </div>
-                    );
-                  })()}
-
-                  {/* Invoice details grid */}
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 py-3 border-b border-border/40 text-xs">
-                    <div>
-                      <p className="text-[10px] text-muted-foreground uppercase font-semibold">Billed To</p>
-                      <p className="font-bold truncate mt-0.5">{booking.customer_name}</p>
-                    </div>
-                    <div>
-                      <p className="text-[10px] text-muted-foreground uppercase font-semibold">Issue Date</p>
-                      <p className="font-medium mt-0.5">{formatDate(booking.created_at)}</p>
-                    </div>
-                    <div>
-                      <p className="text-[10px] text-muted-foreground uppercase font-semibold">Total Amount</p>
-                      <p className="font-extrabold text-violet-600 dark:text-violet-400 mt-0.5">
-                        {(isPackageBooking ? packageFinalTotal : computedTotal).toFixed(3)} {currency}
-                      </p>
-                    </div>
-                    <div>
-                      <p className="text-[10px] text-muted-foreground uppercase font-semibold">Balance Due</p>
-                      <p className={cn('font-bold mt-0.5', hasPendingInvoice && pendingInvoiceAmount > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-foreground')}>
-                        {isCourseRedemption
-                          ? `0.000 ${currency} (Covered)`
-                          : hasPendingInvoice && pendingInvoiceAmount > 0
-                            ? `${pendingInvoiceAmount.toFixed(3)} ${currency}`
-                          : (isPaid || isRewarded || booking.is_paid || booking.payment_status === 'success' || booking.payment_status === 'paid')
-                            ? `0.000 ${currency}`
-                            : `${computedTotal.toFixed(3)} ${currency}`}
-                      </p>
-                    </div>
-                  </div>
-
-                  {/* Itemized breakdown in invoice */}
-                  <div className="pt-1 space-y-2 pb-1">
+                  {/* Itemized breakdown (shown first) */}
+                  <div className="space-y-2 pb-1">
                     <div className="flex items-center justify-between text-xs text-muted-foreground font-semibold">
                       <span>Description</span>
                       <span>Amount</span>
@@ -6096,9 +5885,39 @@ function BookingDetailPopupContent({
                       </div>
                     )}
                   </div>
+
+                  {/* Billed To & Issue Date section (shown after description) */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 border-t border-border/40 text-xs">
+                    <div>
+                      <p className="text-[10px] text-muted-foreground uppercase font-semibold">Billed To</p>
+                      <p className="font-bold truncate mt-0.5">{booking.customer_name}</p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] text-muted-foreground uppercase font-semibold">Issue Date</p>
+                      <p className="font-medium mt-0.5">{formatDate(booking.created_at)}</p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] text-muted-foreground uppercase font-semibold">Total Amount</p>
+                      <p className="font-extrabold text-violet-600 dark:text-violet-400 mt-0.5">
+                        {(isPackageBooking ? packageFinalTotal : computedTotal).toFixed(3)} {currency}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] text-muted-foreground uppercase font-semibold">Balance Due</p>
+                      <p className={cn('font-bold mt-0.5', hasPendingInvoice && pendingInvoiceAmount > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-foreground')}>
+                        {isCourseRedemption
+                          ? `0.000 ${currency} (Covered)`
+                          : hasPendingInvoice && pendingInvoiceAmount > 0
+                            ? `${pendingInvoiceAmount.toFixed(3)} ${currency}`
+                          : (isPaid || isRewarded || booking.is_paid || booking.payment_status === 'success' || booking.payment_status === 'paid')
+                            ? `0.000 ${currency}`
+                            : `${computedTotal.toFixed(3)} ${currency}`}
+                      </p>
+                    </div>
+                  </div>
                 </div>
 
-                {/* 2. Payment Transaction & Gateway Details (one card per invoice) */}
+                {/* 2. Payment Transaction Record (one card per invoice) */}
                 {(() => {
                   const invRows: any[] = Array.isArray((detail as any)?.invoices) && (detail as any).invoices.length > 0
                     ? ((detail as any).invoices as any[])
@@ -6115,10 +5934,13 @@ function BookingDetailPopupContent({
                           const rowStatusRaw = String(inv?.status || inv?.payment_status || 'pending').toLowerCase();
                           const isRowVoucher = inv?.invoice_role === 'voucher_redemption' || String(inv?.payment_method || '').toLowerCase() === 'gift_voucher';
                           const isRowAddl = inv?.invoice_role === 'additional_service' || Boolean(inv?.charge_id);
+                          const isRowSplit = inv?.invoice_role === 'split_payment' || Boolean(inv?.split_leg);
                           const roleLabel = isRowAddl
                             ? 'Additional Charges'
                             : isRowVoucher
                             ? 'Voucher Redemption'
+                            : isRowSplit
+                            ? `Split Payment (${inv?.split_leg || idx + 1}/2)`
                             : 'Primary Booking';
                           const rowProvider = isRowVoucher
                             ? 'gift voucher'
@@ -6169,13 +5991,8 @@ function BookingDetailPopupContent({
                                 <div className="flex flex-wrap items-center gap-2">
                                   <p className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
                                     <CreditCard className="h-3.5 w-3.5 text-primary" />
-                                    <span>Transaction &amp; Gateway Details</span>
+                                    <span>Payment Transaction Record</span>
                                   </p>
-                                  {rowInvNum && (
-                                    <span className="rounded-md bg-violet-500/10 border border-violet-500/20 px-2 py-0.5 font-mono text-[11px] font-bold text-violet-700 dark:text-violet-300">
-                                      {rowInvNum}
-                                    </span>
-                                  )}
                                   <span className="rounded-md bg-muted px-2 py-0.5 text-[10px] font-semibold text-muted-foreground">
                                     {roleLabel}
                                   </span>
@@ -6187,38 +6004,92 @@ function BookingDetailPopupContent({
 
                               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
                                 <div className="rounded-xl bg-card border border-border/40 p-2.5">
-                                  <p className="text-[10px] text-muted-foreground font-medium">Provider / Gateway</p>
-                                  <p className="font-semibold text-foreground mt-0.5 capitalize">{rowProvider.replace(/_/g, ' ')}</p>
+                                  <p className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">
+                                    Invoice Number
+                                  </p>
+                                  <div className="mt-1">
+                                    {rowInvNum ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setSelectedInvoicePopup({
+                                            invoiceNumber: rowInvNum,
+                                            invoiceRecord: rowInvNum === invoiceNumber ? invoiceRecord : null,
+                                            paymentNumber: rowPmtNum || null,
+                                            amount: rowAmt,
+                                            status: ['paid', 'success'].includes(rowStatusRaw) ? 'paid' : rowStatusRaw,
+                                            paymentMethod: rowMethod,
+                                            paymentProvider: rowProvider,
+                                            transactionId: rowTxnId || null,
+                                            paidAt: rowPaidAt ? String(rowPaidAt) : null,
+                                          });
+                                          setShowInvoiceModal(true);
+                                        }}
+                                        className="inline-flex items-center gap-1 font-mono text-xs font-bold text-violet-700 dark:text-violet-300 hover:underline cursor-pointer"
+                                        title="View invoice details"
+                                      >
+                                        <span className="truncate">{rowInvNum}</span>
+                                        <Eye className="h-3 w-3 shrink-0" />
+                                      </button>
+                                    ) : (
+                                      <p className="font-mono text-xs font-semibold text-muted-foreground">Pending</p>
+                                    )}
+                                  </div>
                                 </div>
+
                                 <div className="rounded-xl bg-card border border-border/40 p-2.5">
-                                  <p className="text-[10px] text-muted-foreground font-medium">Payment Method</p>
-                                  <p className="font-semibold text-foreground mt-0.5 font-mono">{rowMethod}</p>
-                                </div>
-                                <div className="rounded-xl bg-card border border-border/40 p-2.5">
-                                  <p className="text-[10px] text-muted-foreground font-medium">Payment Number</p>
-                                  <p className="font-semibold font-mono text-foreground mt-0.5 truncate">
+                                  <p className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">
+                                    Payment Number
+                                  </p>
+                                  <p className="font-mono text-xs font-semibold text-foreground mt-1 truncate">
                                     {rowPmtNum || (['paid', 'success'].includes(rowStatusRaw) ? 'Settled' : 'Pending')}
                                   </p>
                                 </div>
+
                                 <div className="rounded-xl bg-card border border-border/40 p-2.5">
-                                  <p className="text-[10px] text-muted-foreground font-medium">Payment Through</p>
-                                  <p className="font-semibold text-foreground mt-0.5 font-mono">{rowThrough}</p>
-                                </div>
-                                <div className="rounded-xl bg-card border border-border/40 p-2.5">
-                                  <p className="text-[10px] text-muted-foreground font-medium">Amount</p>
-                                  <p className="font-bold text-primary mt-0.5 font-mono">
+                                  <p className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">
+                                    Amount
+                                  </p>
+                                  <p className="font-mono text-xs font-extrabold text-primary mt-1 truncate">
                                     {rowAmt.toFixed(3)} {rowCurr}
                                   </p>
                                 </div>
-                                {inv?.settled_from_voucher_invoice && (
-                                  <div className="rounded-xl bg-card border border-border/40 p-2.5">
-                                    <p className="text-[10px] text-muted-foreground font-medium">Voucher Invoice</p>
-                                    <p className="font-semibold font-mono text-foreground mt-0.5 truncate">
-                                      {String(inv.settled_from_voucher_invoice)}
-                                    </p>
+
+                                <div className="rounded-xl bg-card border border-border/40 p-2.5">
+                                  <p className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">
+                                    Payment Provider
+                                  </p>
+                                  <p className="font-semibold text-foreground capitalize mt-1 truncate">
+                                    {rowProvider.replace(/_/g, ' ')}
+                                  </p>
+                                </div>
+
+                                <div className="rounded-xl bg-card border border-border/40 p-2.5">
+                                  <p className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">
+                                    Payment Method
+                                  </p>
+                                  <p className="font-mono text-xs font-semibold text-foreground mt-1 truncate">
+                                    {rowMethod}
+                                  </p>
+                                </div>
+
+                                <div className="rounded-xl bg-card border border-border/40 p-2.5">
+                                  <p className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">
+                                    Status
+                                  </p>
+                                  <div className="mt-1">
+                                    <span className={cn('inline-block rounded-full px-2 py-0.5 text-[10px] font-bold uppercase', paymentStyle(rowStatusRaw))}>
+                                      {rowStatusRaw.replace(/_/g, ' ')}
+                                    </span>
                                   </div>
-                                )}
+                                </div>
                               </div>
+                              {inv?.settled_from_voucher_invoice && (
+                                <div className="rounded-xl bg-card border border-border/40 px-3 py-2 text-xs flex items-center justify-between text-muted-foreground">
+                                  <span>Voucher Invoice:</span>
+                                  <span className="font-mono font-semibold text-foreground">{String(inv.settled_from_voucher_invoice)}</span>
+                                </div>
+                              )}
 
                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
                                 <div className="rounded-xl bg-card border border-border/40 p-2.5">
@@ -6273,6 +6144,57 @@ function BookingDetailPopupContent({
                                 </div>
                               )}
 
+                              {Array.isArray(inv?.split_payments) && inv.split_payments.length > 0 && (
+                                <div className="rounded-xl bg-card border border-primary/20 p-3 space-y-2">
+                                  <p className="text-[10px] font-bold uppercase tracking-wider text-primary">
+                                    Split Payment Breakdown ({inv.split_payments.length} {inv.split_payments.length === 1 ? 'Leg Paid' : 'Methods'})
+                                  </p>
+                                  <div className="space-y-1.5">
+                                    {inv.split_payments.map((legItem: any, lIdx: number) => {
+                                      const legUrl = String(legItem?.payment_url || '').trim();
+                                      const isLegMyFatoorah =
+                                        String(legItem?.payment_provider || '').toLowerCase().includes('myfatoorah') ||
+                                        String(legItem?.payment_provider || '').toLowerCase().includes('fatoorah');
+                                      return (
+                                        <div
+                                          key={legItem?.payment_id || lIdx}
+                                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/50 bg-muted/20 px-2.5 py-2 text-xs"
+                                        >
+                                          <div className="flex flex-wrap items-center gap-2">
+                                            <span className="rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-bold text-primary">
+                                              #{legItem?.leg ?? lIdx + 1}
+                                            </span>
+                                            <span className="font-semibold capitalize text-foreground">
+                                              {String(legItem?.payment_provider || legItem?.payment_method || 'Payment').replace(/_/g, ' ')}
+                                            </span>
+                                            {legItem?.payment_number && (
+                                              <span className="font-mono text-[11px] text-muted-foreground">
+                                                {String(legItem.payment_number)}
+                                              </span>
+                                            )}
+                                          </div>
+                                          <div className="flex items-center gap-2">
+                                            <span className="font-bold font-mono text-foreground">
+                                              {Number(legItem?.amount || 0).toFixed(3)} {String(legItem?.currency || rowCurr)}
+                                            </span>
+                                            {isLegMyFatoorah && legUrl && (
+                                              <a
+                                                href={legUrl}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="inline-flex items-center gap-1 text-[10px] font-bold text-primary hover:underline"
+                                              >
+                                                <ExternalLink className="h-3 w-3" /> Link
+                                              </a>
+                                            )}
+                                          </div>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              )}
+
                               {isRowMyFatoorah && Boolean(rowPaymentUrl) && (
                                 <div className="rounded-xl bg-card border border-border/40 p-3 space-y-2">
                                   <div className="flex items-center justify-between gap-2">
@@ -6319,9 +6241,45 @@ function BookingDetailPopupContent({
                                         includeMargin={false}
                                       />
                                     </div>
-                                    <div className="min-w-0 flex-1 space-y-0.5">
+                                    <div className="min-w-0 flex-1 space-y-1.5">
                                       <p className="text-xs font-semibold text-foreground">MyFatoorah Payment Link</p>
                                       <p className="text-[11px] text-muted-foreground font-mono truncate">{rowPaymentUrl}</p>
+                                      {Boolean(booking.customer_phone) && (
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          <a
+                                            href={whatsappShareUrl(
+                                              booking.customer_phone,
+                                              `Hello${booking.customer_name ? ` ${booking.customer_name}` : ''}, please complete your USH Spa booking payment (${rowAmt.toFixed(3)} ${rowCurr}) using this link: ${rowPaymentUrl}`
+                                            )}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-50 dark:bg-emerald-950/30 px-2 py-0.5 text-[10px] font-bold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 transition"
+                                          >
+                                            <MessageCircle className="h-3 w-3" />
+                                            <span>WhatsApp</span>
+                                          </a>
+                                          <button
+                                            type="button"
+                                            onClick={async () => {
+                                              try {
+                                                await sendPaymentLinkSms({
+                                                  phone_number: booking.customer_phone!,
+                                                  content: `USHSPA: مرحباً، يرجى استكمال دفع حجزك بمبلغ ${rowAmt.toFixed(3)} ${rowCurr} عبر هذا الرابط: ${rowPaymentUrl}`,
+                                                  language: 'ar',
+                                                });
+                                                setCopiedType(`sms-${idx}`);
+                                                setTimeout(() => setCopiedType(null), 2500);
+                                              } catch {
+                                                // non-blocking
+                                              }
+                                            }}
+                                            className="inline-flex items-center gap-1 rounded-lg border border-sky-500/30 bg-sky-50 dark:bg-sky-950/30 px-2 py-0.5 text-[10px] font-bold text-sky-700 dark:text-sky-300 hover:bg-sky-100 transition cursor-pointer"
+                                          >
+                                            <MessageSquare className="h-3 w-3" />
+                                            <span>{copiedType === `sms-${idx}` ? 'SMS Sent!' : 'Send SMS'}</span>
+                                          </button>
+                                        </div>
+                                      )}
                                     </div>
                                   </div>
                                 </div>
@@ -6337,7 +6295,7 @@ function BookingDetailPopupContent({
                     <div className="rounded-2xl border border-border/60 bg-muted/20 p-4 space-y-3">
                       <div className="flex items-center justify-between">
                         <p className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
-                          <CreditCard className="h-3.5 w-3.5 text-primary" /> Transaction &amp; Gateway Details
+                          <CreditCard className="h-3.5 w-3.5 text-primary" /> Payment Transaction Record
                         </p>
                         <span className={cn('inline-block rounded-full px-2.5 py-0.5 text-[11px] font-bold capitalize', paymentStyle(booking.payment_status))}>
                           {(booking.payment_status || 'unpaid').replace(/_/g, ' ')}
@@ -6346,33 +6304,72 @@ function BookingDetailPopupContent({
 
                       <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
                         <div className="rounded-xl bg-card border border-border/40 p-2.5">
-                          <p className="text-[10px] text-muted-foreground font-medium">Provider / Gateway</p>
-                          <p className="font-semibold text-foreground mt-0.5">{isGiftVoucherBooking ? 'gift voucher' : paymentProvider}</p>
+                          <p className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">
+                            Invoice Number
+                          </p>
+                          <div className="mt-1">
+                            {invoiceNumber ? (
+                              <button
+                                type="button"
+                                onClick={() => setShowInvoiceModal(true)}
+                                className="inline-flex items-center gap-1 font-mono text-xs font-bold text-violet-700 dark:text-violet-300 hover:underline cursor-pointer"
+                                title="View invoice details"
+                              >
+                                <span className="truncate">{invoiceNumber}</span>
+                                <Eye className="h-3 w-3 shrink-0" />
+                              </button>
+                            ) : (
+                              <p className="font-mono text-xs font-semibold text-muted-foreground">Pending</p>
+                            )}
+                          </div>
                         </div>
+
                         <div className="rounded-xl bg-card border border-border/40 p-2.5">
-                          <p className="text-[10px] text-muted-foreground font-medium">Payment Method</p>
-                          <p className="font-semibold text-foreground mt-0.5">{isGiftVoucherBooking ? 'gift_voucher' : isLoyaltyOrRewarded ? 'loyalty_points' : (subPaymentMethod || booking.payment_method || (detail as any)?.payment_method || (paymentDataObj as any)?.payment_method || (detail?.voucher_data as any)?.payment_method || '—')}</p>
-                        </div>
-                        <div className="rounded-xl bg-card border border-border/40 p-2.5">
-                          <p className="text-[10px] text-muted-foreground font-medium">Payment Number</p>
-                          <p className="font-semibold font-mono text-foreground mt-0.5 truncate">{paymentNumber || (isLoyaltyOrRewarded ? '—' : (isRewarded || isPaid || booking.is_paid ? 'Settled' : 'Generated upon settlement'))}</p>
-                        </div>
-                        <div className="rounded-xl bg-card border border-border/40 p-2.5">
-                          <p className="text-[10px] text-muted-foreground font-medium">Payment Through</p>
-                          <p className="font-semibold text-foreground mt-0.5 font-mono">{isGiftVoucherBooking ? 'gift_voucher' : String(detail?.payment_through ?? (booking as any)?.payment_through ?? (booking.raw as any)?.payment_through ?? booking.payment_method ?? 'ushdesk')}</p>
-                        </div>
-                        <div className="rounded-xl bg-card border border-border/40 p-2.5">
-                          <p className="text-[10px] text-muted-foreground font-medium">{isCourseRedemption ? 'Session Balance' : 'Amount'}</p>
-                          <p className="font-bold text-primary mt-0.5 font-mono">
-                            {isCourseRedemption ? `0.000 ${currency} (Covered)` : `${computedTotal.toFixed(3)} ${currency}`}
+                          <p className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">
+                            Payment Number
+                          </p>
+                          <p className="font-mono text-xs font-semibold text-foreground mt-1 truncate">
+                            {paymentNumber || (isLoyaltyOrRewarded ? '—' : (isRewarded || isPaid || booking.is_paid ? 'Settled' : 'Pending'))}
                           </p>
                         </div>
-                        {isCourseRedemption && Boolean(subPrice) && (
-                          <div className="rounded-xl bg-card border border-border/40 p-2.5">
-                            <p className="text-[10px] text-muted-foreground font-medium">Package Total Price</p>
-                            <p className="font-bold text-foreground mt-0.5 font-mono">{parseFloat(subPrice).toFixed(3)} {subCurrency}</p>
+
+                        <div className="rounded-xl bg-card border border-border/40 p-2.5">
+                          <p className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">
+                            Amount
+                          </p>
+                          <p className="font-mono text-xs font-extrabold text-primary mt-1 truncate">
+                            {isCourseRedemption ? `0.000 ${currency}` : `${computedTotal.toFixed(3)} ${currency}`}
+                          </p>
+                        </div>
+
+                        <div className="rounded-xl bg-card border border-border/40 p-2.5">
+                          <p className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">
+                            Payment Provider
+                          </p>
+                          <p className="font-semibold text-foreground capitalize mt-1 truncate">
+                            {isGiftVoucherBooking ? 'gift voucher' : paymentProvider}
+                          </p>
+                        </div>
+
+                        <div className="rounded-xl bg-card border border-border/40 p-2.5">
+                          <p className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">
+                            Payment Method
+                          </p>
+                          <p className="font-mono text-xs font-semibold text-foreground mt-1 truncate">
+                            {isGiftVoucherBooking ? 'gift_voucher' : isLoyaltyOrRewarded ? 'loyalty_points' : (subPaymentMethod || booking.payment_method || (detail as any)?.payment_method || (paymentDataObj as any)?.payment_method || (detail?.voucher_data as any)?.payment_method || '—')}
+                          </p>
+                        </div>
+
+                        <div className="rounded-xl bg-card border border-border/40 p-2.5">
+                          <p className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">
+                            Status
+                          </p>
+                          <div className="mt-1">
+                            <span className={cn('inline-block rounded-full px-2 py-0.5 text-[10px] font-bold uppercase', paymentStyle(booking.payment_status))}>
+                              {(booking.payment_status || 'unpaid').replace(/_/g, ' ')}
+                            </span>
                           </div>
-                        )}
+                        </div>
                       </div>
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
@@ -6474,9 +6471,45 @@ function BookingDetailPopupContent({
                                 includeMargin={false}
                               />
                             </div>
-                            <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="min-w-0 flex-1 space-y-1.5">
                               <p className="text-xs font-semibold text-foreground">MyFatoorah Payment Link</p>
                               <p className="text-[11px] text-muted-foreground font-mono truncate">{effectivePaymentUrl}</p>
+                              {Boolean(booking.customer_phone) && (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <a
+                                    href={whatsappShareUrl(
+                                      booking.customer_phone,
+                                      `Hello${booking.customer_name ? ` ${booking.customer_name}` : ''}, please complete your USH Spa booking payment (${computedTotal.toFixed(3)} ${currency}) using this link: ${effectivePaymentUrl}`
+                                    )}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-50 dark:bg-emerald-950/30 px-2 py-0.5 text-[10px] font-bold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 transition"
+                                  >
+                                    <MessageCircle className="h-3 w-3" />
+                                    <span>WhatsApp</span>
+                                  </a>
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      try {
+                                        await sendPaymentLinkSms({
+                                          phone_number: booking.customer_phone!,
+                                          content: `USHSPA: مرحباً، يرجى استكمال دفع حجزك بمبلغ ${computedTotal.toFixed(3)} ${currency} عبر هذا الرابط: ${effectivePaymentUrl}`,
+                                          language: 'ar',
+                                        });
+                                        setCopiedType('sms-single');
+                                        setTimeout(() => setCopiedType(null), 2500);
+                                      } catch {
+                                        // non-blocking
+                                      }
+                                    }}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-sky-500/30 bg-sky-50 dark:bg-sky-950/30 px-2 py-0.5 text-[10px] font-bold text-sky-700 dark:text-sky-300 hover:bg-sky-100 transition cursor-pointer"
+                                  >
+                                    <MessageSquare className="h-3 w-3" />
+                                    <span>{copiedType === 'sms-single' ? 'SMS Sent!' : 'Send SMS'}</span>
+                                  </button>
+                                </div>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -7272,11 +7305,11 @@ function BookingDetailPopupContent({
             serviceDuration: serviceDuration,
             addonsDuration: effAddonsDuration,
             extraMinutes: effExtraMinutes,
-            extraPrice: extraPrice,
+            extraPrice: isPackageBooking ? packagePaidExtraTotal : extraPrice,
             addons: isPackageBooking
               ? packageAddonsList.map((a) => ({
                   name: a.name,
-                  price: 0,
+                  price: a.price,
                   duration: a.duration,
                 }))
               : discountedBreakdown.addons.map((a) => ({
@@ -7333,6 +7366,255 @@ function BookingDetailPopupContent({
             ),
             redeemedServices: (detail?.voucher_data as any)?.redeemed_services || (booking.raw as any)?.voucher_data?.redeemed_services || packageServicesList.map((s) => ({ name: s.name, duration: s.duration })),
             remainingServices: (detail?.voucher_data as any)?.remaining_services || (booking.raw as any)?.voucher_data?.remaining_services || null,
+            invoices: (() => {
+              const rawInvs: any[] = Array.isArray((detail as any)?.invoices)
+                ? ((detail as any).invoices as any[])
+                : Array.isArray((booking.raw as any)?.invoices)
+                ? ((booking.raw as any).invoices as any[])
+                : [];
+              const addlInvs = rawInvs.filter(
+                (r) => r?.invoice_role === 'additional_service' || Boolean(r?.charge_id)
+              );
+              const hasAddlInvoice = addlInvs.length > 0;
+              const allAddlNotesLower = addlInvs
+                .map((r) => String(r?.notes || '').toLowerCase())
+                .join(' | ');
+              const addlMentionsExtra =
+                allAddlNotesLower.includes('extra') || /\+\s*\d+\s*min/i.test(allAddlNotesLower);
+              const paidPkgAddons = isPackageBooking
+                ? packageAddonsList.filter((a) => a.price > 0)
+                : [];
+              const includedPkgAddons = isPackageBooking
+                ? packageAddonsList.filter((a) => a.price <= 0)
+                : [];
+
+              const buildPrimaryItems = (invAmt: number) => {
+                const lines: Array<{ label: string; value?: string | null; isHeader?: boolean; indent?: boolean }> = [];
+                // Resolve actual booked/redeemed service names (never show a parent package name
+                // when the actual included service(s) are available in sessions/voucher_data/receiptServices)
+                const redeemedSvcsArr: Array<{ name: string; duration: number }> = (() => {
+                  const fromSessions = rawSessions.flatMap((s: any) => {
+                    const sList = Array.isArray(s?.services) ? s.services : [];
+                    if (sList.length > 0) {
+                      return sList.map((sv: any) => ({
+                        name: String(sv?.service_name ?? sv?.name ?? sv?.service_data?.name ?? '').trim(),
+                        duration: Number(sv?.duration_minutes ?? sv?.base_duration ?? sv?.service_data?.duration_minutes ?? 0) || 0,
+                      }));
+                    }
+                    const sName = String(s?.service_name ?? s?.service_data?.name ?? '').trim();
+                    return sName ? [{ name: sName, duration: Number(s?.services_duration ?? s?.duration_minutes ?? 0) || 0 }] : [];
+                  }).filter((x) => x.name && !x.name.toLowerCase().includes('package'));
+                  if (fromSessions.length > 0) return fromSessions;
+
+                  const vdRed = (detail?.voucher_data as any)?.redeemed_services || (booking.raw as any)?.voucher_data?.redeemed_services;
+                  if (Array.isArray(vdRed) && vdRed.length > 0) {
+                    const mapped = vdRed
+                      .map((r: any) => ({
+                        name: String(r?.name ?? r?.service_name ?? '').trim(),
+                        duration: Number(r?.duration ?? r?.duration_minutes ?? 0) || 0,
+                      }))
+                      .filter((x: { name: string }) => x.name && !x.name.toLowerCase().includes('package'));
+                    if (mapped.length > 0) return mapped;
+                  }
+
+                  const fromReceipt = receiptServices
+                    .map((rs) => ({ name: String(rs.name || '').trim(), duration: Number(rs.duration ?? 0) || 0 }))
+                    .filter((x) => x.name && !x.name.toLowerCase().includes('package'));
+                  return fromReceipt;
+                })();
+
+                if (isPackageBooking) {
+                  const pkgSvcs = packageServicesList.length > 0 ? packageServicesList : redeemedSvcsArr;
+                  if (pkgSvcs.length > 0) {
+                    pkgSvcs.forEach((sv, sIdx) => {
+                      const showAmt = pkgSvcs.length === 1 && includedPkgAddons.length === 0;
+                      lines.push({
+                        label: `${pkgSvcs.length > 1 ? `#${sIdx + 1} ` : ''}${sv.name}${sv.duration > 0 ? ` (${sv.duration}m)` : ''}`,
+                        value: showAmt ? invAmt.toFixed(2) : 'Included',
+                      });
+                    });
+                  } else {
+                    lines.push({
+                      label: booking.service_name || 'Spa Service',
+                      value: invAmt.toFixed(2),
+                    });
+                  }
+                  if (includedPkgAddons.length > 0) {
+                    includedPkgAddons.forEach((ad) => {
+                      lines.push({
+                        label: `+ ${ad.name}${ad.duration > 0 ? ` (${ad.duration}m)` : ''}`,
+                        value: 'Included',
+                        indent: true,
+                      });
+                    });
+                  }
+                  if (effExtraMinutes > 0 && packagePaidExtraTotal <= 0 && !addlMentionsExtra) {
+                    lines.push({
+                      label: `+ Extra Time (${effExtraMinutes}m)`,
+                      value: 'Included',
+                      indent: true,
+                    });
+                  }
+                } else {
+                  const primaryAddons: Array<{ name: string; duration: number; price: number }> = [];
+                  let runningSvcSum = 0;
+                  const resolvedSvcs = discountedBreakdown.services.map((sv, sIdx) => {
+                    const isPkgLabel = String(sv.name || '').toLowerCase().includes('package');
+                    const actualSvc = redeemedSvcsArr[sIdx] || (discountedBreakdown.services.length === 1 ? redeemedSvcsArr[0] : undefined);
+                    const name = (isPkgLabel && actualSvc?.name) ? actualSvc.name : (sv.name || actualSvc?.name || 'Spa Service');
+                    const duration = sv.duration > 0 ? sv.duration : (actualSvc?.duration || 0);
+                    runningSvcSum += sv.discountedPrice;
+                    return { name, duration, price: sv.discountedPrice };
+                  });
+
+                  const primaryAlreadyFull = hasAddlInvoice && invAmt > 0 && Math.abs(runningSvcSum - invAmt) <= 0.05;
+                  if (!primaryAlreadyFull) {
+                    discountedBreakdown.addons.forEach((ad) => {
+                      const adNameLow = String(ad.name || '').trim().toLowerCase();
+                      const isInAddlNotes = Boolean(adNameLow && allAddlNotesLower.includes(adNameLow));
+                      if (!isInAddlNotes) {
+                        primaryAddons.push({ name: ad.name, duration: ad.duration, price: ad.discountedPrice });
+                      }
+                    });
+                  }
+
+                  const primaryAddonsSum = primaryAddons.reduce((s, a) => s + a.price, 0);
+                  const includeExtraOnPrimary =
+                    !primaryAlreadyFull &&
+                    effExtraMinutes > 0 &&
+                    !addlMentionsExtra &&
+                    !(hasAddlInvoice && invAmt > 0 && Math.abs(runningSvcSum + primaryAddonsSum - invAmt) <= 0.05);
+
+                  resolvedSvcs.forEach((sv, sIdx) => {
+                    // When a single service is the sole line on the primary invoice (e.g. partial voucher redemption),
+                    // display the exact settled invoice amount so the line matches the invoice total.
+                    const displayPrice =
+                      resolvedSvcs.length === 1 && primaryAddons.length === 0 && !includeExtraOnPrimary && invAmt > 0
+                        ? invAmt
+                        : sv.price;
+                    lines.push({
+                      label: `${resolvedSvcs.length > 1 ? `#${sIdx + 1} ` : ''}${sv.name}${sv.duration > 0 ? ` (${sv.duration}m)` : ''}`,
+                      value: displayPrice.toFixed(2),
+                    });
+                  });
+
+                  primaryAddons.forEach((ad) => {
+                    lines.push({
+                      label: `+ ${ad.name}${ad.duration > 0 ? ` (${ad.duration}m)` : ''}`,
+                      value: ad.price.toFixed(2),
+                      indent: true,
+                    });
+                  });
+
+                  if (includeExtraOnPrimary) {
+                    lines.push({
+                      label: `+ Extra Time (${effExtraMinutes}m)`,
+                      value: discountedBreakdown.extraPrice.toFixed(2),
+                      indent: true,
+                    });
+                  }
+                }
+                return lines;
+              };
+
+              const buildAdditionalItems = (inv: any, invAmt: number) => {
+                const lines: Array<{ label: string; value?: string | null; isHeader?: boolean; indent?: boolean }> = [];
+                const rawNote = String(inv?.notes || '').trim();
+                const noteLow = rawNote.toLowerCase();
+                const noteMentionsExtra = noteLow.includes('extra') || /\+\s*\d+\s*min/i.test(noteLow);
+
+                const candidateLines: Array<{ label: string; price: number }> = [];
+                if (isPackageBooking) {
+                  paidPkgAddons.forEach((ad) => {
+                    const adLow = String(ad.name || '').trim().toLowerCase();
+                    if (!rawNote || (adLow && noteLow.includes(adLow))) {
+                      candidateLines.push({
+                        label: `+ ${ad.name}${ad.duration > 0 ? ` (${ad.duration}m)` : ''}`,
+                        price: ad.price,
+                      });
+                    }
+                  });
+                  if (effExtraMinutes > 0 && packagePaidExtraTotal > 0 && (!rawNote || noteMentionsExtra)) {
+                    candidateLines.push({
+                      label: `+ Extra Time (${effExtraMinutes}m)`,
+                      price: packagePaidExtraTotal,
+                    });
+                  }
+                } else {
+                  discountedBreakdown.addons.forEach((ad) => {
+                    const adLow = String(ad.name || '').trim().toLowerCase();
+                    if (ad.discountedPrice > 0 && adLow && noteLow.includes(adLow)) {
+                      candidateLines.push({
+                        label: `+ ${ad.name}${ad.duration > 0 ? ` (${ad.duration}m)` : ''}`,
+                        price: ad.discountedPrice,
+                      });
+                    }
+                  });
+                  if (effExtraMinutes > 0 && discountedBreakdown.extraPrice > 0 && (!rawNote || noteMentionsExtra)) {
+                    candidateLines.push({
+                      label: `+ Extra Time (${effExtraMinutes}m)`,
+                      price: discountedBreakdown.extraPrice,
+                    });
+                  }
+                }
+                const candSum = candidateLines.reduce((s, c) => s + c.price, 0);
+                if (candidateLines.length > 0 && Math.abs(candSum - invAmt) <= 0.05) {
+                  candidateLines.forEach((c) => {
+                    lines.push({ label: c.label, value: c.price.toFixed(2) });
+                  });
+                  return lines;
+                }
+                if (rawNote) {
+                  const cleaned = rawNote
+                    .replace(/\s+to\s+Booking\s+BOK\/\S+/i, '')
+                    .replace(/^Additional Charges\s*·\s*/i, '')
+                    .trim();
+                  if (cleaned) {
+                    lines.push({ label: cleaned, value: invAmt.toFixed(2) });
+                    return lines;
+                  }
+                }
+                lines.push({ label: 'Additional Services / Extra Time', value: invAmt.toFixed(2) });
+                return lines;
+              };
+
+              return rawInvs.map((inv: any, idx: number) => {
+                const isVoucherInv =
+                  inv?.invoice_role === 'voucher_redemption' ||
+                  String(inv?.payment_method || '').toLowerCase() === 'gift_voucher';
+                const isAddlInv =
+                  inv?.invoice_role === 'additional_service' || Boolean(inv?.charge_id);
+                const isSplitInv =
+                  inv?.invoice_role === 'split_payment' || inv?.split_leg != null;
+                const invAmt = Number(inv?.amount ?? 0) || 0;
+                const title = isAddlInv
+                  ? 'Additional Charges'
+                  : isVoucherInv
+                  ? 'Voucher Redemption'
+                  : isSplitInv
+                  ? `Split Payment (${inv?.split_leg ?? idx + 1}/${rawInvs.length})`
+                  : 'Primary Booking';
+                const items = isAddlInv
+                  ? buildAdditionalItems(inv, invAmt)
+                  : isSplitInv && idx > 0
+                  ? [{ label: `Split payment leg ${inv?.split_leg ?? idx + 1} of ${rawInvs.length}`, value: invAmt.toFixed(2) }]
+                  : buildPrimaryItems(invAmt);
+                return {
+                  invoiceNumber: inv?.invoice_number ? String(inv.invoice_number) : null,
+                  title,
+                  invoiceRole: inv?.invoice_role ? String(inv.invoice_role) : null,
+                  splitLeg: inv?.split_leg != null ? Number(inv.split_leg) : null,
+                  amount: invAmt,
+                  currency: inv?.currency || currency,
+                  paymentMethod: isVoucherInv ? 'gift_voucher' : (inv?.payment_method || null),
+                  paymentProvider: isVoucherInv ? 'gift_voucher' : (inv?.payment_provider || null),
+                  paymentNumber: inv?.payment_number ? String(inv.payment_number) : null,
+                  notes: inv?.notes ? String(inv.notes) : null,
+                  status: inv?.status || inv?.payment_status || null,
+                  items,
+                };
+              });
+            })(),
           }}
           onClose={() => setShowReceiptModal(false)}
         />

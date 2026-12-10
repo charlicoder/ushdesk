@@ -1419,6 +1419,18 @@ function VoucherDetailModal({
   const [renewingLink, setRenewingLink] = useState(false);
   const [renewError, setRenewError] = useState<string | null>(null);
   const [showInvoiceModal, setShowInvoiceModal] = useState(false);
+  const [selectedInvoicePopup, setSelectedInvoicePopup] = useState<{
+    invoiceNumber: string;
+    paymentNumber: string | null;
+    amount: number;
+    currency: string;
+    status: string;
+    paymentMethod: string | null;
+    paymentProvider: string | null;
+    transactionId: string | null;
+    traceId: string | null;
+    paidAt: string | null;
+  } | null>(null);
   const [showMakePaymentModal, setShowMakePaymentModal] = useState(false);
   const [showRescheduleDeliveryModal, setShowRescheduleDeliveryModal] = useState(false);
   const [invoiceRecord, setInvoiceRecord] = useState<Record<string, any> | null>(null);
@@ -1918,7 +1930,25 @@ function VoucherDetailModal({
     )
   );
 
+  const splitInvoicesList: any[] = Array.isArray((voucher.payment_data as any)?.invoices)
+    ? (voucher.payment_data as any).invoices
+    : [];
+  const hasUnpaidSplitInvoice =
+    Boolean((voucher.payment_data as any)?.is_split_payment) &&
+    (
+      splitInvoicesList.some((inv: any) => !['paid', 'success'].includes(String(inv?.status || inv?.payment_status || 'pending').toLowerCase())) ||
+      Number((voucher.payment_data as any)?.remaining_amount ?? 0) > 0.001
+    );
+  const isPartialSplitPayment = Boolean(
+    hasUnpaidSplitInvoice ||
+    (
+      String((voucher.payment_data as any)?.status || '').toLowerCase() === 'partial' &&
+      Number((voucher.payment_data as any)?.remaining_amount ?? 0) > 0.001
+    )
+  );
+
   const isPaid = Boolean(
+    !isPartialSplitPayment &&
     !isPaymentRefunded &&
     !isPaymentPartiallyRefunded &&
     !isPaymentCancelled &&
@@ -3490,137 +3520,10 @@ function VoucherDetailModal({
           ) : activeTab === 'payments' ? (
             /* ── TAB 2: PAYMENT & INVOICES ── */
             <div className="space-y-4">
-              {/* 1. Official Invoice Card */}
+              {/* 1. Description & Billing Summary Card */}
               <div className="rounded-2xl border border-violet-200/60 dark:border-violet-800/40 bg-gradient-to-br from-violet-50/40 via-card to-card dark:from-violet-950/20 p-5 space-y-4 shadow-xs">
-                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-border/40">
-                  <div className="flex items-center gap-4 flex-wrap">
-                    {/* Invoice Number */}
-                    <div className="flex items-center gap-2.5">
-                      <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-violet-600/10 text-violet-600 dark:text-violet-400 border border-violet-500/20">
-                        <FileText className="h-5 w-5" />
-                      </div>
-                      <div>
-                        <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Invoice Number</p>
-                        <div className="flex items-center gap-2 mt-0.5 flex-wrap">
-                          <button
-                            type="button"
-                            onClick={() => setShowInvoiceModal(true)}
-                            className="group/inv inline-flex items-center gap-1.5 text-sm font-mono font-extrabold text-foreground hover:text-violet-600 dark:hover:text-violet-400 transition cursor-pointer text-left"
-                            title="Click to view full invoice details"
-                          >
-                            <span className="underline underline-offset-4 decoration-violet-400/60 group-hover/inv:decoration-violet-600">
-                              {invoiceNumber || 'Pending Generation'}
-                            </span>
-                            <Eye className="h-3.5 w-3.5 text-violet-500 opacity-75 group-hover/inv:opacity-100 shrink-0" />
-                          </button>
-                          {Boolean(invoiceNumber) && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                navigator.clipboard.writeText(invoiceNumber!);
-                                setCopiedType('invoice');
-                                setTimeout(() => setCopiedType(null), 2000);
-                              }}
-                              className="text-muted-foreground hover:text-foreground transition cursor-pointer p-1"
-                              title="Copy invoice number"
-                            >
-                              {copiedType === 'invoice' ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="hidden sm:block h-8 w-px bg-border/60" />
-
-                    {/* Payment Number */}
-                    <div className="flex items-center gap-2.5">
-                      <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-emerald-600/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
-                        <CreditCard className="h-5 w-5" />
-                      </div>
-                      <div>
-                        <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Payment Number</p>
-                        <div className="flex items-center gap-2 mt-0.5 flex-wrap">
-                          <span className="text-sm font-mono font-extrabold text-foreground">
-                            {paymentNumber || (isPaid ? 'Settled' : 'Generated upon settlement')}
-                          </span>
-                          {Boolean(paymentNumber) && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                navigator.clipboard.writeText(paymentNumber!);
-                                setCopiedType('pmt');
-                                setTimeout(() => setCopiedType(null), 2000);
-                              }}
-                              className="text-muted-foreground hover:text-foreground transition cursor-pointer p-1"
-                              title="Copy payment number"
-                            >
-                              {copiedType === 'pmt' ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-2 flex-wrap justify-end shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => setShowInvoiceModal(true)}
-                      className="inline-flex items-center gap-1 text-xs font-bold text-violet-600 dark:text-violet-400 hover:bg-violet-500/10 px-2.5 py-1 rounded-lg border border-violet-500/20 transition cursor-pointer"
-                      title="Open invoice details"
-                    >
-                      <Eye className="h-3.5 w-3.5" />
-                      <span>View Invoice</span>
-                    </button>
-                    <span className={cn(
-                      'inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-bold',
-                      isPaid
-                        ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20'
-                        : 'bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-500/20'
-                    )}>
-                      {isPaid ? <CheckCircle2 className="h-3 w-3" /> : <Clock className="h-3 w-3" />}
-                      {isPaid ? 'PAID' : 'DRAFT'}
-                    </span>
-                    {Boolean(invoiceNumber) && (
-                      <Link
-                        href={`/finance/invoices?search=${encodeURIComponent(invoiceNumber!)}`}
-                        target="_blank"
-                        className="inline-flex items-center gap-1 text-xs font-bold text-muted-foreground hover:text-foreground hover:underline px-2 py-1 rounded-lg hover:bg-muted/40 transition"
-                      >
-                        <span>Accounting</span>
-                        <ExternalLink className="h-3 w-3" />
-                      </Link>
-                    )}
-                  </div>
-                </div>
-
-                {/* Invoice details grid */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 py-3 border-b border-border/40 text-xs">
-                  <div>
-                    <p className="text-[10px] text-muted-foreground uppercase font-semibold">Billed To</p>
-                    <p className="font-bold truncate mt-0.5">{voucher.sender_data?.name || voucher.sender_details?.name || voucher.recipient_data?.name || 'Customer'}</p>
-                  </div>
-                  <div>
-                    <p className="text-[10px] text-muted-foreground uppercase font-semibold">Issue Date</p>
-                    <p className="font-medium mt-0.5">{formatDate(voucher.created_at)}</p>
-                  </div>
-                  <div>
-                    <p className="text-[10px] text-muted-foreground uppercase font-semibold">Total Amount</p>
-                    <p className="font-extrabold text-violet-600 dark:text-violet-400 mt-0.5">
-                      {formatAmount(voucher.total_amount, voucher.currency)}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-[10px] text-muted-foreground uppercase font-semibold">Balance Due</p>
-                    <p className="font-bold mt-0.5 text-foreground">
-                      {isPaid ? formatAmount(0, voucher.currency) : formatAmount(voucher.total_amount, voucher.currency)}
-                    </p>
-                  </div>
-                </div>
-
-                {/* Itemized breakdown in invoice */}
-                <div className="pt-1 space-y-2.5 pb-1">
+                {/* Itemized breakdown (shown first) */}
+                <div className="space-y-2.5 pb-1">
                   <div className="flex items-center justify-between text-xs text-muted-foreground font-semibold">
                     <span>Description</span>
                     <span>Amount</span>
@@ -3792,301 +3695,447 @@ function VoucherDetailModal({
                         </span>
                       </div>
                     )}
-                    <div className="flex items-center justify-between text-xs text-muted-foreground">
-                      <span className="text-[10px] uppercase font-bold tracking-wider">Billed To</span>
-                      <span className="font-bold text-foreground">
-                        {voucher.sender_data?.name || voucher.sender_details?.name || voucher.recipient_data?.name || 'Customer'}
-                        {(voucher.sender_data?.phone_number || voucher.sender_details?.phone_number) ? (
-                          <span className="text-[11px] font-normal text-muted-foreground ml-1.5 font-mono">
-                            ({voucher.sender_data?.phone_number || voucher.sender_details?.phone_number})
-                          </span>
-                        ) : null}
-                      </span>
-                    </div>
+                  </div>
+                </div>
+
+                {/* Billed To & Issue Date section (shown after description) */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 border-t border-border/40 text-xs">
+                  <div>
+                    <p className="text-[10px] text-muted-foreground uppercase font-semibold">Billed To</p>
+                    <p className="font-bold truncate mt-0.5">
+                      {voucher.sender_data?.name || voucher.sender_details?.name || voucher.recipient_data?.name || 'Customer'}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] text-muted-foreground uppercase font-semibold">Issue Date</p>
+                    <p className="font-medium mt-0.5">{formatDate(voucher.created_at)}</p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] text-muted-foreground uppercase font-semibold">Total Amount</p>
+                    <p className="font-extrabold text-violet-600 dark:text-violet-400 mt-0.5">
+                      {formatAmount(voucher.total_amount, voucher.currency)}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] text-muted-foreground uppercase font-semibold">Balance Due</p>
+                    <p className="font-bold mt-0.5 text-foreground">
+                      {isPaid
+                        ? formatAmount(0, voucher.currency)
+                        : isPartialSplitPayment && Number((voucher.payment_data as any)?.remaining_amount ?? 0) > 0
+                        ? formatAmount((voucher.payment_data as any).remaining_amount, voucher.currency)
+                        : formatAmount(voucher.total_amount, voucher.currency)}
+                    </p>
                   </div>
                 </div>
               </div>
 
-              {/* 2. Payment Transaction Record */}
-              <div className="rounded-2xl border border-border/60 bg-muted/20 p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <CreditCard className="h-4 w-4 text-primary" />
-                    <h4 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
-                      Payment Transaction Record
-                    </h4>
-                  </div>
-                  <span className={cn(
-                    'rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase',
-                    isPaymentRefunded
-                      ? 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
-                      : isPaymentPartiallyRefunded
-                      ? 'bg-violet-100 text-violet-700 dark:bg-violet-950/60 dark:text-violet-300'
-                      : isPaymentCancelled
-                      ? 'bg-zinc-200 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300'
-                      : isPaid
-                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-                      : 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
-                  )}>
-                    {isPaymentRefunded
-                      ? (latestPaymentStatus === 'refunded_with_points' ? 'REFUNDED (POINTS)' : 'REFUNDED')
-                      : isPaymentPartiallyRefunded
-                      ? 'PARTIALLY REFUNDED'
-                      : isPaymentCancelled
-                      ? 'CANCELLED'
-                      : isPaid
-                      ? 'PAID'
-                      : (voucher.status === 'payment_pending' ? 'PAYMENT PENDING' : 'UNPAID')}
-                  </span>
-                </div>
+              {/* 2. Payment Transaction Record (1 card for single payment, 2 cards for split payment) */}
+              {(() => {
+                const rawCards: any[] =
+                  splitInvoicesList.length > 0
+                    ? splitInvoicesList
+                    : Array.isArray((voucher.payment_data as any)?.split_payments) &&
+                      (voucher.payment_data as any).split_payments.length > 0
+                    ? (voucher.payment_data as any).split_payments
+                    : purchasePayments.length > 1
+                    ? purchasePayments.map((p: any, i: number) => ({
+                        leg: i + 1,
+                        split_leg: i + 1,
+                        invoice_number: p.invoice_number,
+                        payment_id: p.id,
+                        payment_number: p.payment_number,
+                        payment_provider: p.payment_provider,
+                        payment_method: p.payment_method,
+                        status: ['success', 'paid'].includes(String(p.status || '').toLowerCase()) ? 'paid' : 'pending',
+                        amount: p.total_amount,
+                        currency: p.currency || voucher.currency,
+                        transaction_id: p.transaction_id || p.reference_id,
+                        reference_id: p.reference_id,
+                        track_id: p.track_id,
+                        payment_url: p.payment_url,
+                        paid_at: p.paid_at,
+                      }))
+                    : [
+                        {
+                          invoice_number: invoiceNumber,
+                          payment_number: paymentNumber,
+                          payment_provider:
+                            latestPayment?.payment_provider ||
+                            voucher.payment_provider ||
+                            voucher.payment_data?.data?.InvoiceTransactions?.[0]?.PaymentGateway ||
+                            activePaymentLink?.gateway ||
+                            activePaymentLink?.provider ||
+                            'MyFatoorah',
+                          payment_method:
+                            latestPayment?.payment_method ||
+                            (voucher.payment_data?.data?.InvoiceTransactions?.[0]?.TransactionStatus
+                              ? 'Card / Online'
+                              : activePaymentLink
+                              ? 'Payment Link'
+                              : '—'),
+                          amount: voucher.total_amount,
+                          currency: voucher.currency,
+                          status: isPaymentRefunded
+                            ? 'refunded'
+                            : isPaymentPartiallyRefunded
+                            ? 'partially_refunded'
+                            : isPaymentCancelled
+                            ? 'cancelled'
+                            : isPaid
+                            ? 'paid'
+                            : voucher.status === 'payment_pending'
+                            ? 'payment_pending'
+                            : 'pending',
+                          transaction_id: transactionId,
+                          track_id: authCode,
+                          payment_url: effectivePaymentUrl,
+                          paid_at:
+                            latestPayment?.paid_at ||
+                            voucher.payment_data?.data?.InvoiceTransactions?.[0]?.TransactionDate ||
+                            (voucher as any).paid_at ||
+                            activePaymentLink?.paid_at ||
+                            null,
+                          payment_link_id: activePaymentLink?.id || null,
+                        },
+                      ];
 
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
-                  <div className="rounded-xl bg-card border border-border/40 p-2.5">
-                    <p className="text-[10px] text-muted-foreground font-medium">Provider / Gateway</p>
-                    <p className="font-semibold text-foreground mt-0.5">
-                      {latestPayment?.payment_provider || voucher.payment_provider || voucher.payment_data?.data?.InvoiceTransactions?.[0]?.PaymentGateway || activePaymentLink?.gateway || activePaymentLink?.provider || 'MyFatoorah'}
-                    </p>
-                  </div>
-                  <div className="rounded-xl bg-card border border-border/40 p-2.5">
-                    <p className="text-[10px] text-muted-foreground font-medium">Payment Method</p>
-                    <p className="font-semibold text-foreground mt-0.5 capitalize">
-                      {latestPayment?.payment_method || (voucher.payment_data?.data?.InvoiceTransactions?.[0]?.TransactionStatus ? 'Card / Online' : (activePaymentLink ? 'Payment Link' : '—'))}
-                    </p>
-                  </div>
-                  <div className="rounded-xl bg-card border border-border/40 p-2.5">
-                    <p className="text-[10px] text-muted-foreground font-medium">Channel / Source</p>
-                    <p className="font-semibold text-foreground mt-0.5 uppercase font-mono">
-                      {(voucher.payment_through && voucher.payment_through.toLowerCase() !== 'other')
-                        ? voucher.payment_through
-                        : (latestPayment?.payment_through || voucher.payment_through || 'USHDESK')}
-                    </p>
-                  </div>
-                  <div className="rounded-xl bg-card border border-border/40 p-2.5">
-                    <p className="text-[10px] text-muted-foreground font-medium">Amount</p>
-                    <p className="font-bold text-primary mt-0.5 font-mono">{formatAmount(voucher.total_amount, voucher.currency)}</p>
-                  </div>
-                </div>
+                const isSplitCards = rawCards.length > 1 || Boolean((voucher.payment_data as any)?.is_split_payment);
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
-                  {/* Card 1: Transaction / Ref ID */}
-                  <div className="rounded-xl bg-card border border-border/40 p-2.5">
-                    <div className="flex items-center justify-between">
-                      <p className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">Transaction / Ref ID</p>
-                      {Boolean(transactionId) && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            navigator.clipboard.writeText(transactionId!);
-                            setCopiedType('txn');
-                            setTimeout(() => setCopiedType(null), 2000);
-                          }}
-                          className="text-muted-foreground hover:text-foreground transition cursor-pointer p-0.5"
-                          title="Copy transaction ID"
-                        >
-                          {copiedType === 'txn' ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
-                        </button>
-                      )}
-                    </div>
-                    <p className="font-mono text-xs font-semibold text-foreground mt-0.5 truncate" title={transactionId || undefined}>
-                      {transactionId || (isPaid ? 'Settled' : 'Generated upon settlement')}
-                    </p>
-                  </div>
-
-                  {/* Card 2: Trace / Auth Code */}
-                  <div className="rounded-xl bg-card border border-border/40 p-2.5">
-                    <div className="flex items-center justify-between">
-                      <p className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">Trace / Auth Code</p>
-                      {Boolean(authCode) && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            navigator.clipboard.writeText(authCode!);
-                            setCopiedType('trace');
-                            setTimeout(() => setCopiedType(null), 2000);
-                          }}
-                          className="text-muted-foreground hover:text-foreground transition cursor-pointer p-0.5"
-                          title="Copy authorization/trace code"
-                        >
-                          {copiedType === 'trace' ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
-                        </button>
-                      )}
-                    </div>
-                    <p className="font-mono text-xs font-semibold text-foreground mt-0.5 truncate" title={authCode || undefined}>
-                      {authCode || '—'}
-                    </p>
-                  </div>
-                </div>
-
-                {(isPaymentRefunded || isPaymentPartiallyRefunded) && amountRefundedNum > 0 && (
-                  <div className="rounded-xl bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200/70 dark:border-rose-800/40 px-3 py-2 text-xs flex items-center justify-between text-rose-700 dark:text-rose-300">
-                    <span className="font-semibold">Refunded Amount:</span>
-                    <span className="font-mono font-bold">
-                      {formatAmount(amountRefundedNum, latestPayment?.currency || voucher.currency)}
-                    </span>
-                  </div>
-                )}
-
-                {(latestPayment?.paid_at || voucher.payment_data?.data?.InvoiceTransactions?.[0]?.TransactionDate || (voucher as any).paid_at || activePaymentLink?.paid_at) && (
-                  <div className="rounded-xl bg-card border border-border/40 px-3 py-2 text-xs flex items-center justify-between text-muted-foreground">
-                    <span>Paid Timestamp:</span>
-                    <span className="font-medium text-foreground">
-                      {formatDateTime(latestPayment?.paid_at || voucher.payment_data?.data?.InvoiceTransactions?.[0]?.TransactionDate || (voucher as any).paid_at || activePaymentLink?.paid_at)}
-                    </span>
-                  </div>
-                )}
-              </div>
-
-              {/* 3. Customer Payment Link */}
-              <div className="rounded-2xl border border-border/60 bg-muted/20 p-4 space-y-3 flex flex-col">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <QrCode className="h-4 w-4 text-primary" />
-                    <h4 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
-                      Customer Payment Link
-                    </h4>
-                  </div>
-                  {Boolean(effectivePaymentUrl) && (
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={handleCopyPaymentUrl}
-                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary hover:bg-primary/10 px-2 py-1 rounded-lg transition cursor-pointer"
-                        title="Copy Payment Link"
-                      >
-                        {copiedPaymentUrl ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-                        <span>{copiedPaymentUrl ? 'Copied' : 'Copy URL'}</span>
-                      </button>
-                      <a
-                        href={effectivePaymentUrl!}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary hover:bg-primary/10 px-2 py-1 rounded-lg transition cursor-pointer"
-                        title="Open Payment Link"
-                      >
-                        <ExternalLink className="h-3.5 w-3.5" />
-                        <span>Open Link</span>
-                      </a>
-                    </div>
-                  )}
-                </div>
-
-                {effectivePaymentUrl ? (
+                return (
                   <div className="space-y-3">
-                    <div className="flex items-center gap-3.5 rounded-xl border border-border/40 bg-card/70 p-3">
-                      <div className="p-2 bg-white rounded-xl shadow-xs border border-border/50 shrink-0">
-                        <QRCodeSVG
-                          value={effectivePaymentUrl}
-                          size={72}
-                          level="M"
-                          includeMargin={false}
-                        />
-                      </div>
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex items-center gap-2">
-                          <p className="text-xs font-bold text-foreground">Scan QR Code to Pay</p>
-                          {activePaymentLink?.status && (
-                            <span className={cn(
-                              'rounded-full px-2 py-0.5 text-[9px] font-extrabold uppercase',
-                              activePaymentLink.status === 'paid' || activePaymentLink.status === 'success'
-                                ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-                                : 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
-                            )}>
-                              {activePaymentLink.status}
+                    {rawCards.map((card: any, cIdx: number) => {
+                      const cInvNum = String(card?.invoice_number || '').trim();
+                      const cPmtNum = String(card?.payment_number || '').trim();
+                      const cAmt = Number(card?.amount ?? voucher.total_amount ?? 0) || 0;
+                      const cCurr = String(card?.currency || voucher.currency || 'KWD');
+                      const cStatusRaw = String(card?.status || card?.payment_status || 'pending').toLowerCase();
+                      const cIsPaid = cStatusRaw === 'paid' || cStatusRaw === 'success';
+                      const cIsRefunded = cStatusRaw.includes('refund');
+                      const cIsCancelled = cStatusRaw === 'cancelled' || cStatusRaw === 'canceled';
+                      const cProv = String(card?.payment_provider || '—');
+                      const cMethod = String(card?.payment_method || '—');
+                      const cTxn = String(card?.transaction_id || card?.reference_id || '').trim();
+                      const cTrace = String(card?.track_id || card?.reference_id || '').trim();
+                      const matchedCardLink =
+                        paymentLinks.find((l) => {
+                          if (card?.payment_link_id && String(l.id) === String(card.payment_link_id)) return true;
+                          if (cInvNum && l.invoice_number && String(l.invoice_number).trim() === cInvNum) return true;
+                          if (card?.split_leg && l.split_leg === Number(card.split_leg)) return true;
+                          return false;
+                        }) || (!isSplitCards ? activePaymentLink : null);
+                      const cUrl = String(card?.payment_url || matchedCardLink?.payment_url || '').trim();
+                      const txnKey = `v-txn-${cIdx}`;
+                      const traceKey = `v-trace-${cIdx}`;
+                      const linkKey = `v-link-${cIdx}`;
+                      const cShareMsg = cUrl
+                        ? `Hello${voucher.sender_data?.name ? ` ${voucher.sender_data.name}` : ''}, please complete your USH Spa Gift Voucher payment (${cAmt.toFixed(3)} ${cCurr}) using this link: ${cUrl}`
+                        : '';
+
+                      return (
+                        <div
+                          key={card?.invoice_id || card?.payment_id || cIdx}
+                          className="rounded-2xl border border-border/60 bg-muted/20 p-4 space-y-3"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <CreditCard className="h-4 w-4 text-primary" />
+                              <h4 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                                Payment Transaction Record
+                              </h4>
+                              {isSplitCards && (
+                                <span className="rounded-md bg-primary/10 px-2 py-0.5 text-[10px] font-bold text-primary">
+                                  Split {card?.split_leg ?? card?.leg ?? cIdx + 1}/2
+                                </span>
+                              )}
+                            </div>
+                            <span
+                              className={cn(
+                                'rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase',
+                                cIsRefunded
+                                  ? 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
+                                  : cIsCancelled
+                                  ? 'bg-zinc-200 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300'
+                                  : cIsPaid
+                                  ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                  : 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                              )}
+                            >
+                              {cIsRefunded
+                                ? 'REFUNDED'
+                                : cIsCancelled
+                                ? 'CANCELLED'
+                                : cIsPaid
+                                ? 'PAID'
+                                : 'PENDING'}
                             </span>
+                          </div>
+
+                          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
+                            <div className="rounded-xl bg-card border border-border/40 p-2.5">
+                              <p className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">
+                                Invoice Number
+                              </p>
+                              <div className="mt-1">
+                                {cInvNum ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedInvoicePopup({
+                                        invoiceNumber: cInvNum,
+                                        paymentNumber: cPmtNum || null,
+                                        amount: cAmt,
+                                        currency: cCurr,
+                                        status: cIsPaid ? 'completed' : cStatusRaw,
+                                        paymentMethod: cMethod !== '—' ? cMethod : null,
+                                        paymentProvider: cProv !== '—' ? cProv : null,
+                                        transactionId: cTxn || null,
+                                        traceId: cTrace || null,
+                                        paidAt: card?.paid_at ? String(card.paid_at) : null,
+                                      });
+                                      setShowInvoiceModal(true);
+                                    }}
+                                    className="inline-flex items-center gap-1 font-mono text-xs font-bold text-violet-700 dark:text-violet-300 hover:underline cursor-pointer"
+                                    title="View invoice details"
+                                  >
+                                    <span className="truncate">{cInvNum}</span>
+                                    <Eye className="h-3 w-3 shrink-0" />
+                                  </button>
+                                ) : (
+                                  <p className="font-mono text-xs font-semibold text-muted-foreground">Pending</p>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="rounded-xl bg-card border border-border/40 p-2.5">
+                              <p className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">
+                                Payment Number
+                              </p>
+                              <p className="font-mono text-xs font-semibold text-foreground mt-1 truncate">
+                                {cPmtNum || (cIsPaid ? 'Settled' : 'Pending')}
+                              </p>
+                            </div>
+
+                            <div className="rounded-xl bg-card border border-border/40 p-2.5">
+                              <p className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">
+                                Amount
+                              </p>
+                              <p className="font-mono text-xs font-extrabold text-primary mt-1 truncate">
+                                {formatAmount(cAmt, cCurr)}
+                              </p>
+                            </div>
+
+                            <div className="rounded-xl bg-card border border-border/40 p-2.5">
+                              <p className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">
+                                Payment Provider
+                              </p>
+                              <p className="font-semibold text-foreground capitalize mt-1 truncate">
+                                {cProv.replace(/_/g, ' ')}
+                              </p>
+                            </div>
+
+                            <div className="rounded-xl bg-card border border-border/40 p-2.5">
+                              <p className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">
+                                Payment Method
+                              </p>
+                              <p className="font-mono text-xs font-semibold text-foreground mt-1 truncate">
+                                {cMethod}
+                              </p>
+                            </div>
+
+                            <div className="rounded-xl bg-card border border-border/40 p-2.5">
+                              <p className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">
+                                Status
+                              </p>
+                              <div className="mt-1">
+                                <span
+                                  className={cn(
+                                    'inline-block rounded-full px-2 py-0.5 text-[10px] font-bold uppercase',
+                                    cIsRefunded
+                                      ? 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
+                                      : cIsCancelled
+                                      ? 'bg-zinc-200 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300'
+                                      : cIsPaid
+                                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                      : 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                                  )}
+                                >
+                                  {cIsRefunded ? 'REFUNDED' : cIsCancelled ? 'CANCELLED' : cIsPaid ? 'PAID' : 'PENDING'}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                            <div className="rounded-xl bg-card border border-border/40 p-2.5">
+                              <div className="flex items-center justify-between">
+                                <p className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">Transaction / Ref ID</p>
+                                {Boolean(cTxn) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      navigator.clipboard.writeText(cTxn);
+                                      setCopiedType(txnKey);
+                                      setTimeout(() => setCopiedType(null), 2000);
+                                    }}
+                                    className="text-muted-foreground hover:text-foreground transition cursor-pointer p-0.5"
+                                    title="Copy transaction ID"
+                                  >
+                                    {copiedType === txnKey ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                                  </button>
+                                )}
+                              </div>
+                              <p className="font-mono text-xs font-semibold text-foreground mt-0.5 truncate">
+                                {cTxn || (cIsPaid ? 'Settled' : 'Generated upon settlement')}
+                              </p>
+                            </div>
+
+                            <div className="rounded-xl bg-card border border-border/40 p-2.5">
+                              <div className="flex items-center justify-between">
+                                <p className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">Trace / Auth Code</p>
+                                {Boolean(cTrace) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      navigator.clipboard.writeText(cTrace);
+                                      setCopiedType(traceKey);
+                                      setTimeout(() => setCopiedType(null), 2000);
+                                    }}
+                                    className="text-muted-foreground hover:text-foreground transition cursor-pointer p-0.5"
+                                    title="Copy authorization/trace code"
+                                  >
+                                    {copiedType === traceKey ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                                  </button>
+                                )}
+                              </div>
+                              <p className="font-mono text-xs font-semibold text-foreground mt-0.5 truncate">
+                                {cTrace || '—'}
+                              </p>
+                            </div>
+                          </div>
+
+                          {Boolean(card?.paid_at) && (
+                            <div className="rounded-xl bg-card border border-border/40 px-3 py-2 text-xs flex items-center justify-between text-muted-foreground">
+                              <span>Paid Timestamp:</span>
+                              <span className="font-medium text-foreground">{formatDateTime(String(card.paid_at))}</span>
+                            </div>
+                          )}
+
+                          {Boolean(cUrl) && (
+                            <div className="rounded-xl bg-card border border-border/40 p-3 space-y-2.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5">
+                                  <QrCode className="h-3.5 w-3.5 text-primary" />
+                                  <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                                    Customer Payment Link
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      navigator.clipboard.writeText(cUrl);
+                                      setCopiedType(linkKey);
+                                      setTimeout(() => setCopiedType(null), 2000);
+                                    }}
+                                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary hover:bg-primary/10 px-2 py-0.5 rounded-lg transition cursor-pointer"
+                                  >
+                                    {copiedType === linkKey ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                                    <span>{copiedType === linkKey ? 'Copied' : 'Copy URL'}</span>
+                                  </button>
+                                  <a
+                                    href={cUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary hover:bg-primary/10 px-2 py-0.5 rounded-lg transition"
+                                  >
+                                    <ExternalLink className="h-3 w-3" />
+                                    <span>Open Link</span>
+                                  </a>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-3">
+                                <div className="p-1.5 bg-white rounded-lg shadow-xs border border-border/50 shrink-0">
+                                  <QRCodeSVG value={cUrl} size={56} level="M" includeMargin={false} />
+                                </div>
+                                <div className="min-w-0 flex-1 space-y-1.5">
+                                  <p className="text-[11px] text-muted-foreground font-mono truncate">{cUrl}</p>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {targetSharePhone && (
+                                      <>
+                                        <a
+                                          href={whatsappShareUrl(targetSharePhone, cShareMsg)}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-50 dark:bg-emerald-950/30 px-2.5 py-1 text-[11px] font-bold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 transition"
+                                        >
+                                          <MessageCircle className="h-3 w-3" />
+                                          <span>WhatsApp</span>
+                                        </a>
+                                        <button
+                                          type="button"
+                                          disabled={sendingSms}
+                                          onClick={async () => {
+                                            setSendingSms(true);
+                                            setSmsFeedback(null);
+                                            try {
+                                              await sendPaymentLinkSms({
+                                                phone_number: targetSharePhone,
+                                                content: `USHSPA: مرحباً، يرجى استكمال دفع قسيمة الهدايا بمبلغ ${cAmt.toFixed(3)} ${cCurr} عبر هذا الرابط: ${cUrl}`,
+                                                language: 'ar',
+                                              });
+                                              setSmsSent(true);
+                                              setSmsFeedback({ type: 'success', message: 'Payment link SMS sent successfully.' });
+                                              setTimeout(() => setSmsSent(false), 3500);
+                                            } catch (err) {
+                                              setSmsFeedback({
+                                                type: 'error',
+                                                message: err instanceof Error ? err.message : 'Failed to send SMS.',
+                                              });
+                                            } finally {
+                                              setSendingSms(false);
+                                            }
+                                          }}
+                                          className="inline-flex items-center gap-1 rounded-lg border border-sky-500/30 bg-sky-50 dark:bg-sky-950/30 px-2.5 py-1 text-[11px] font-bold text-sky-700 dark:text-sky-300 hover:bg-sky-100 transition cursor-pointer disabled:opacity-60"
+                                        >
+                                          <MessageSquare className="h-3 w-3" />
+                                          <span>{sendingSms ? 'Sending…' : smsSent ? 'SMS Sent!' : 'Send SMS'}</span>
+                                        </button>
+                                      </>
+                                    )}
+                                    {matchedCardLink && !cIsPaid && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleSyncPaymentLink(matchedCardLink.id)}
+                                        disabled={syncingLink}
+                                        className="inline-flex items-center gap-1 rounded-lg border border-border/60 bg-muted/40 px-2.5 py-1 text-[11px] font-semibold text-muted-foreground hover:text-foreground transition cursor-pointer disabled:opacity-50"
+                                      >
+                                        <RefreshCw className={cn('h-3 w-3', syncingLink && 'animate-spin text-primary')} />
+                                        <span>Check Status</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
                           )}
                         </div>
-                        <p className="text-[11px] text-muted-foreground font-mono break-all line-clamp-2">
-                          {effectivePaymentUrl}
-                        </p>
-                      </div>
-                    </div>
+                      );
+                    })}
 
-                    {/* Share and status sync actions */}
-                    <div className="flex flex-wrap items-center gap-2 pt-1">
-                      {targetSharePhone && (
-                        <>
-                          <a
-                            href={whatsappShareUrl(targetSharePhone, paymentShareMessage)}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-50 dark:bg-emerald-950/30 px-3 py-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 transition"
-                          >
-                            <MessageCircle className="h-3.5 w-3.5" />
-                            <span>Share WhatsApp</span>
-                          </a>
-                          <button
-                            type="button"
-                            onClick={handleSendPaymentLinkSms}
-                            disabled={sendingSms}
-                            className={cn(
-                              'inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold transition shadow-xs cursor-pointer disabled:opacity-60',
-                              smsSent
-                                ? 'border-emerald-500 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
-                                : 'border-sky-500/30 bg-sky-50 dark:bg-sky-950/30 text-sky-700 dark:text-sky-300 hover:bg-sky-100'
-                            )}
-                          >
-                            {sendingSms ? (
-                              <>
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                <span>Sending SMS…</span>
-                              </>
-                            ) : smsSent ? (
-                              <>
-                                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
-                                <span>SMS Sent!</span>
-                              </>
-                            ) : (
-                              <>
-                                <MessageSquare className="h-3.5 w-3.5" />
-                                <span>Send SMS</span>
-                              </>
-                            )}
-                          </button>
-                        </>
-                      )}
-                      {isPaymentLinkExpired && activePaymentLink && (
-                        <button
-                          type="button"
-                          onClick={() => handleRenewPaymentLink(activePaymentLink.id)}
-                          disabled={renewingLink}
-                          className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-50 dark:bg-amber-950/30 px-3 py-1.5 text-xs font-bold text-amber-700 dark:text-amber-300 hover:bg-amber-100 transition disabled:opacity-60 cursor-pointer"
-                        >
-                          {renewingLink ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-                          <span>{renewingLink ? 'Creating…' : 'Create New Payment Link'}</span>
-                        </button>
-                      )}
-                      {activePaymentLink && (
-                        <button
-                          type="button"
-                          onClick={() => handleSyncPaymentLink(activePaymentLink.id)}
-                          disabled={syncingLink}
-                          className="inline-flex items-center gap-1.5 rounded-xl border border-border/60 bg-muted/40 px-3 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition disabled:opacity-50 ml-auto cursor-pointer"
-                        >
-                          <RefreshCw className={cn('h-3.5 w-3.5', syncingLink && 'animate-spin text-primary')} />
-                          <span>{syncingLink ? 'Checking...' : 'Check Status'}</span>
-                        </button>
-                      )}
-                    </div>
-
-                    {isPaymentLinkExpired && (
-                      <div className="flex items-center gap-2 rounded-xl border border-amber-300/60 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
-                        <AlertCircle className="h-4 w-4 shrink-0" />
-                        <span className="flex-1">
-                          This payment link expired{activePaymentLink?.expires_at ? ` on ${new Date(activePaymentLink.expires_at).toLocaleString()}` : ''}. Create a new one to collect payment.
+                    {(isPaymentRefunded || isPaymentPartiallyRefunded) && amountRefundedNum > 0 && (
+                      <div className="rounded-xl bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200/70 dark:border-rose-800/40 px-3 py-2 text-xs flex items-center justify-between text-rose-700 dark:text-rose-300">
+                        <span className="font-semibold">Refunded Amount:</span>
+                        <span className="font-mono font-bold">
+                          {formatAmount(amountRefundedNum, latestPayment?.currency || voucher.currency)}
                         </span>
-                      </div>
-                    )}
-                    {renewError && (
-                      <div className="flex items-center gap-2 rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                        <AlertCircle className="h-4 w-4 shrink-0" />
-                        <span className="flex-1">{renewError}</span>
                       </div>
                     )}
 
                     {smsFeedback && (
                       <div
                         className={cn(
-                          'flex items-center gap-2 rounded-xl px-3 py-2 text-xs transition mt-2',
+                          'flex items-center gap-2 rounded-xl px-3 py-2 text-xs transition',
                           smsFeedback.type === 'success'
                             ? 'border border-emerald-300/60 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-200'
                             : 'border border-destructive/30 bg-destructive/10 text-destructive'
@@ -4108,25 +4157,8 @@ function VoucherDetailModal({
                       </div>
                     )}
                   </div>
-                ) : (
-                  <div className="flex flex-col sm:flex-row items-center justify-between gap-3 rounded-xl border border-dashed border-border/60 bg-card/40 p-4 text-xs">
-                    <div className="flex items-center gap-2.5 text-muted-foreground">
-                      <AlertCircle className="h-4 w-4 shrink-0 text-amber-500" />
-                      <span>No customer payment link generated yet for this voucher.</span>
-                    </div>
-                    {!isPaid && (
-                      <button
-                        type="button"
-                        onClick={() => setShowMakePaymentModal(true)}
-                        className="inline-flex items-center gap-2 rounded-xl bg-primary hover:bg-primary/90 text-white px-3.5 py-1.5 text-xs font-bold transition shadow-xs shrink-0 cursor-pointer"
-                      >
-                        <CreditCard className="h-3.5 w-3.5" />
-                        <span>Generate Payment Link</span>
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
+                );
+              })()}
             </div>
           ) : (
             /* ── TAB 3: HISTORY & AUDIT LOG ── */
@@ -4414,49 +4446,78 @@ function VoucherDetailModal({
       )}
 
       {/* Invoice Details Modal */}
-      {showInvoiceModal && (
-        <InvoiceDetailModal
-          invoiceNumber={invoiceNumber || `INV-${voucher.voucher_number || voucher.id.slice(0, 8)}`}
-          invoiceRecord={invoiceRecord}
-          bookingData={{
-            customerName: voucher.sender_data?.name || voucher.sender_details?.name || voucher.recipient_data?.name || 'Customer',
-            customerPhone: voucher.sender_data?.phone_number || voucher.sender_details?.phone_number,
-            customerEmail: voucher.sender_data?.email || voucher.sender_details?.email,
-            serviceName: voucher.service_data?.name || (isPhysical ? 'Gift Voucher / Physical Items' : 'Gift Voucher'),
-            servicePrice: packageOrServicePrice || voucher.service_data?.base_price || voucher.service_data?.price || voucher.total_amount,
-            isPackage: isPackageVoucher,
-            packageName: isPackageVoucher ? packageName : null,
-            packagePrice: isPackageVoucher ? packageOrServicePrice : null,
-            includedServices: isPackageVoucher ? packageIncludedServices : undefined,
-            orderedItems: physicalItems,
-            addons: voucher.addons,
-            services: (voucher.services ?? []).map((sv) => ({
-              name: sv.service_data?.name || 'Spa Service',
-              price: getVoucherServicePrice(sv),
-              addons: sv.addons ?? [],
-              extraMinutes: Number(sv.extra_time) > 0 ? Number(sv.extra_time) : 0,
-              extraPrice: sv.price_for_extra_time ? parseFloat(String(sv.price_for_extra_time)) : 0,
-            })),
-            extraMinutes: voucher.extra_time,
-            extraPrice: voucher.price_for_extra_time ? parseFloat(voucher.price_for_extra_time) : 0,
-            totalPrice: voucher.total_amount,
-            currency: voucher.currency,
-            paymentMethod: latestPayment?.payment_method || (voucher.payment_data?.data?.InvoiceTransactions?.[0]?.TransactionStatus ? 'Card / Online' : 'Payment Link'),
-            paymentProvider: latestPayment?.payment_provider || voucher.payment_provider || voucher.payment_data?.data?.InvoiceTransactions?.[0]?.PaymentGateway || activePaymentLink?.gateway || activePaymentLink?.provider || 'MyFatoorah',
-            paymentThrough: (voucher.payment_through && voucher.payment_through.toLowerCase() !== 'other')
-              ? voucher.payment_through
-              : (latestPayment?.payment_through || voucher.payment_through || 'ushdesk'),
-            paymentNumber: paymentNumber,
-            paymentDate: latestPayment?.paid_at || voucher.payment_data?.data?.InvoiceTransactions?.[0]?.TransactionDate || (voucher as any).paid_at || activePaymentLink?.paid_at,
-            transactionId: transactionId,
-            traceId: authCode,
-            bookingNumber: voucher.voucher_number || `VOU-${voucher.id.slice(0, 8)}`,
-            branchName: voucher.branch_data?.name,
-            status: isPaid ? 'completed' : 'pending',
-          }}
-          onClose={() => setShowInvoiceModal(false)}
-        />
-      )}
+      {showInvoiceModal && (() => {
+        const activeInvNum =
+          selectedInvoicePopup?.invoiceNumber ||
+          invoiceNumber ||
+          `INV-${voucher.voucher_number || voucher.id.slice(0, 8)}`;
+        const activeInvRecord =
+          selectedInvoicePopup && selectedInvoicePopup.invoiceNumber !== invoiceNumber
+            ? null
+            : invoiceRecord;
+        return (
+          <InvoiceDetailModal
+            key={activeInvNum}
+            invoiceNumber={activeInvNum}
+            invoiceRecord={activeInvRecord}
+            bookingData={{
+              customerName: voucher.sender_data?.name || voucher.sender_details?.name || voucher.recipient_data?.name || 'Customer',
+              customerPhone: voucher.sender_data?.phone_number || voucher.sender_details?.phone_number,
+              customerEmail: voucher.sender_data?.email || voucher.sender_details?.email,
+              serviceName: voucher.service_data?.name || (isPhysical ? 'Gift Voucher / Physical Items' : 'Gift Voucher'),
+              servicePrice: selectedInvoicePopup ? selectedInvoicePopup.amount : (packageOrServicePrice || voucher.service_data?.base_price || voucher.service_data?.price || voucher.total_amount),
+              isPackage: isPackageVoucher,
+              packageName: isPackageVoucher ? packageName : null,
+              packagePrice: isPackageVoucher ? (selectedInvoicePopup ? selectedInvoicePopup.amount : packageOrServicePrice) : null,
+              includedServices: isPackageVoucher ? packageIncludedServices : undefined,
+              orderedItems: physicalItems,
+              addons: voucher.addons,
+              services: (voucher.services ?? []).map((sv) => ({
+                name: sv.service_data?.name || 'Spa Service',
+                price: getVoucherServicePrice(sv),
+                addons: sv.addons ?? [],
+                extraMinutes: Number(sv.extra_time) > 0 ? Number(sv.extra_time) : 0,
+                extraPrice: sv.price_for_extra_time ? parseFloat(String(sv.price_for_extra_time)) : 0,
+              })),
+              extraMinutes: voucher.extra_time,
+              extraPrice: voucher.price_for_extra_time ? parseFloat(voucher.price_for_extra_time) : 0,
+              totalPrice: selectedInvoicePopup ? selectedInvoicePopup.amount : voucher.total_amount,
+              currency: selectedInvoicePopup?.currency || voucher.currency,
+              paymentMethod:
+                selectedInvoicePopup?.paymentMethod ||
+                latestPayment?.payment_method ||
+                (voucher.payment_data?.data?.InvoiceTransactions?.[0]?.TransactionStatus ? 'Card / Online' : 'Payment Link'),
+              paymentProvider:
+                selectedInvoicePopup?.paymentProvider ||
+                latestPayment?.payment_provider ||
+                voucher.payment_provider ||
+                voucher.payment_data?.data?.InvoiceTransactions?.[0]?.PaymentGateway ||
+                activePaymentLink?.gateway ||
+                activePaymentLink?.provider ||
+                'MyFatoorah',
+              paymentThrough: (voucher.payment_through && voucher.payment_through.toLowerCase() !== 'other')
+                ? voucher.payment_through
+                : (latestPayment?.payment_through || voucher.payment_through || 'ushdesk'),
+              paymentNumber: selectedInvoicePopup ? selectedInvoicePopup.paymentNumber : paymentNumber,
+              paymentDate:
+                selectedInvoicePopup?.paidAt ||
+                latestPayment?.paid_at ||
+                voucher.payment_data?.data?.InvoiceTransactions?.[0]?.TransactionDate ||
+                (voucher as any).paid_at ||
+                activePaymentLink?.paid_at,
+              transactionId: selectedInvoicePopup ? selectedInvoicePopup.transactionId : transactionId,
+              traceId: selectedInvoicePopup ? selectedInvoicePopup.traceId : authCode,
+              bookingNumber: voucher.voucher_number || `VOU-${voucher.id.slice(0, 8)}`,
+              branchName: voucher.branch_data?.name,
+              status: selectedInvoicePopup ? selectedInvoicePopup.status : (isPaid ? 'completed' : 'pending'),
+            }}
+            onClose={() => {
+              setShowInvoiceModal(false);
+              setSelectedInvoicePopup(null);
+            }}
+          />
+        );
+      })()}
 
       {/* Make Payment Modal (Step 1: Select Provider -> Step 2: Make Payment Now) */}
       {showMakePaymentModal && (
@@ -4474,6 +4535,7 @@ function VoucherDetailModal({
           targetLabel="Voucher No:"
           amount={voucher.total_amount}
           currency={voucher.currency}
+          allowSplitPayment={true}
           customerName={voucher.sender_data?.name || voucher.sender_details?.name || voucher.recipient_data?.name || 'Customer'}
           customerPhone={senderPhone || recipientPhone}
           onPaymentSuccess={() => {
