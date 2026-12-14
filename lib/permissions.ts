@@ -28,6 +28,7 @@ export const PERMISSIONS = {
   APPOINTMENTS_GIFT_VOUCHER_DELETE:        'deskmenu.appointments.gift_voucher.delete',
   APPOINTMENTS_GIFT_VOUCHER_UPDATE_STATUS: 'deskmenu.appointments.gift_voucher.update_status',
   APPOINTMENTS_GIFT_VOUCHER_REPORT:        'deskmenu.appointments.gift_voucher.report',
+  APPOINTMENTS_GIFT_VOUCHER_DISCOUNT:      'deskmenu.appointments.gift_voucher.discount',
 
   // ── Bookings submenus ────────────────────────────────────────────────────────
   BOOKINGS_BOOKING_LIST:         'deskmenu.bookings.booking_list',
@@ -478,6 +479,14 @@ export const VOUCHER_REPORT_PERMISSIONS = [
   'vouchers.export',
 ] as const;
 
+export const VOUCHER_DISCOUNT_PERMISSIONS = [
+  'deskmenu.appointments.gift_voucher.discount',
+  'appointments.gift_voucher.discount',
+  'gift_voucher.discount',
+  'vouchers.discount',
+  'vouchers.apply_discount',
+] as const;
+
 export function canEditGiftVoucher(
   userType: string | undefined | null,
   permissions: string[],
@@ -524,6 +533,23 @@ export function canGenerateVoucherReport(
   if (isAdministratorRole(roleInfo, user)) return true;
   if (roleInfo?.is_superuser === true) return true;
   return VOUCHER_REPORT_PERMISSIONS.some((p) => permissions.includes(p));
+}
+
+/**
+ * Returns true if the user is allowed to view/apply discounts in Create Gift Voucher.
+ * - Admins, superusers, and Administrator roles always have access (no permission check needed).
+ * - Other users must explicitly hold `deskmenu.appointments.gift_voucher.discount`.
+ */
+export function canApplyVoucherDiscount(
+  userType: string | undefined | null,
+  permissions: string[],
+  roleInfo?: RoleInfoLike | null,
+  user?: UserLike | null,
+): boolean {
+  if (isAdmin(userType)) return true;
+  if (isAdministratorRole(roleInfo, user)) return true;
+  if (roleInfo?.is_superuser === true) return true;
+  return VOUCHER_DISCOUNT_PERMISSIONS.some((p) => permissions.includes(p));
 }
 
 export const THERAPIST_COMMISSION_VIEW_PERMISSIONS = [

@@ -1075,13 +1075,16 @@ function SectionLabel({ icon: Icon, label }: { icon: React.ElementType; label: s
   );
 }
 
+// Feature flag: set to `true` to re-enable Home Service in Choose Branch
+const SHOW_HOME_SERVICE_BRANCH = false;
+
 // ── Main Modal ─────────────────────────────────────────────────────────────────
 
 export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
   const authHeader = `Bearer ${token}`;
   const currentUser = useAppSelector((s) => s.auth.user);
   const roleInfo = useAppSelector((s) => s.auth.roleInfo);
-  const { canApplyDiscount: allowDiscount } = usePermissions();
+  const { canApplyVoucherDiscount: allowDiscount } = usePermissions();
   const [discount, setDiscount] = useState<string>('');
   const [discountRequestedBy, setDiscountRequestedBy] = useState<string>('');
 
@@ -2443,14 +2446,20 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
             )}
 
             {/* ══ STEP: CHOOSE BRANCH (Step 2 for Digital, Step 3 for Physical) ══ */}
-            {step === branchStepNumber && (
+            {step === branchStepNumber && (() => {
+              const visibleBranches = SHOW_HOME_SERVICE_BRANCH
+                ? allBranches
+                : allBranches.filter((b) => !isHomeServiceBranch(b));
+              return (
               <div className="space-y-4">
                 <div className="flex items-center justify-between">
                   <SectionLabel icon={MapPin} label="Choose Branch" />
-                  <span className="text-[11px] text-muted-foreground">{allBranches.length} locations available</span>
+                  <span className="text-[11px] text-muted-foreground">{visibleBranches.length} locations available</span>
                 </div>
                 <p className="text-xs text-muted-foreground -mt-2">
-                  Select a spa branch or Home Service to view available treatments and experiences.
+                  {SHOW_HOME_SERVICE_BRANCH
+                    ? 'Select a spa branch or Home Service to view available treatments and experiences.'
+                    : 'Select a spa branch to view available treatments and experiences.'}
                 </p>
 
                 {/* Selected Product Banner if Physical */}
@@ -2508,13 +2517,18 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
                   </div>
                 )}
 
-                {!branchesLoading && allBranches.length === 0 && !branchesError && (
+                {!branchesLoading && visibleBranches.length === 0 && !branchesError && (
                   <p className="text-xs text-muted-foreground py-6 text-center">No branches available.</p>
                 )}
 
-                {!branchesLoading && allBranches.length > 0 && (
-                  <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-4 gap-3">
-                    {allBranches.map((br) => {
+                {!branchesLoading && visibleBranches.length > 0 && (
+                  <div className={cn(
+                    'grid gap-3',
+                    SHOW_HOME_SERVICE_BRANCH
+                      ? 'grid-cols-2 sm:grid-cols-4 md:grid-cols-4'
+                      : 'grid-cols-2 sm:grid-cols-3 md:grid-cols-3'
+                  )}>
+                    {visibleBranches.map((br) => {
                       const isSel = String(selectedBranch?.branch_id || selectedBranch?.id || '') === String(br.branch_id || br.id || '');
                       const isHome = isHomeServiceBranch(br);
                       return (
@@ -2574,7 +2588,8 @@ export function CreateVoucherModal({ token, onClose, onSuccess }: Props) {
                   </div>
                 )}
               </div>
-            )}
+              );
+            })()}
 
             {/* ══ STEP (SERVICE & ROOM): Requirement 1.iii ══ */}
             {step === serviceStepNumber && (

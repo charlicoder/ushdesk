@@ -15,6 +15,7 @@ import {
   canDeleteGiftVoucher,
   canUpdateVoucherStatus,
   canGenerateVoucherReport,
+  canApplyVoucherDiscount,
   canEditCustomer,
   canEditEmployee,
   canDeleteCustomer,
@@ -74,6 +75,9 @@ export function usePermissions() {
 
     /** True if user has permission to generate gift voucher reports */
     canGenerateVoucherReport: adminAccess || canGenerateVoucherReport(userType, permissions, roleInfo, user),
+
+    /** True if user has permission to apply discounts when creating gift vouchers */
+    canApplyVoucherDiscount: adminAccess || canApplyVoucherDiscount(userType, permissions, roleInfo, user),
 
     /** True if user has permission to edit customer profile details */
     canEditCustomer: adminAccess || canEditCustomer(userType, permissions, roleInfo, user),
