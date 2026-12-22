@@ -33,6 +33,7 @@ export interface MakePaymentModalProps {
   targetLabel?: string;
   invoiceId?: string | null;
   invoiceNumber?: string | null;
+  supplementaryPaymentId?: string | null;
   amount: string | number;
   currency?: string;
   customerName?: string | null;
@@ -139,6 +140,7 @@ export function MakePaymentModal({
   targetLabel,
   invoiceId,
   invoiceNumber,
+  supplementaryPaymentId,
   amount,
   currency = 'KWD',
   customerName,
@@ -730,6 +732,28 @@ export function MakePaymentModal({
         } catch (payErr) {
           console.warn('Payment record warning:', payErr);
         }
+      } else if (supplementaryPaymentId) {
+        // Pay a specific pending supplementary (additional charges) invoice on the voucher
+        const res = await authedFetch(
+          `/booknpay/api/v1/vouchers/${id}/additional-charges/${supplementaryPaymentId}/pay/`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify({
+              payment_method: 'knet_card',
+              payment_provider: 'knet_pos',
+              payment_gateway: 'KNET',
+              payment_through: 'knet_pos',
+              transaction_reference: ref,
+              reference_id: ref,
+              notes: knetNotes.trim() || 'Paid via KNET Card at branch',
+            }),
+          }
+        );
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => ({}));
+          throw new Error(errJson.detail || errJson.message || `Failed to confirm supplementary KNET payment (${res.status})`);
+        }
       } else {
         // Voucher status update
         try {
@@ -868,6 +892,28 @@ export function MakePaymentModal({
           });
         } catch (payErr) {
           console.warn('Payment record warning:', payErr);
+        }
+      } else if (supplementaryPaymentId) {
+        // Pay a specific pending supplementary (additional charges) invoice on the voucher
+        const res = await authedFetch(
+          `/booknpay/api/v1/vouchers/${id}/additional-charges/${supplementaryPaymentId}/pay/`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify({
+              payment_method: 'boubyan_link',
+              payment_provider: 'boubyan',
+              payment_gateway: 'Other',
+              payment_through: 'boubyan_link',
+              transaction_reference: ref,
+              reference_id: ref,
+              notes: cashNotes.trim() || 'Paid via Boubyan Link',
+            }),
+          }
+        );
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => ({}));
+          throw new Error(errJson.detail || errJson.message || `Failed to confirm supplementary Boubyan Link payment (${res.status})`);
         }
       } else {
         // Voucher status update

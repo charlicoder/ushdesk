@@ -24,6 +24,7 @@ import { RescheduleBookingModal } from '@/components/bookings/RescheduleBookingM
 import { RedeemVoucherModal } from '@/components/bookings/RedeemVoucherModal';
 import { MyReferralLinkButton } from '@/components/bookings/MyReferralLinkButton';
 import { MakePaymentModal } from '@/components/bookings/MakePaymentModal';
+import { MultiSelectDrop } from '@/components/bookings/MultiSelectDrop';
 import { InvoiceDetailModal } from '@/components/bookings/InvoiceDetailModal';
 import { VoucherCancellationModal } from '@/components/bookings/VoucherCancellationModal';
 import { paymentLinksApi, whatsappShareUrl, smsShareUrl, sendPaymentLinkSms, type PaymentLink } from '@/lib/paymentLinks';
@@ -937,15 +938,30 @@ function VoucherShareDropdown({
 
 function EditVoucherModal({
   voucher,
+  isAdmin = false,
+  token,
+  initialMode = 'details',
   onClose,
   onSuccess,
 }: {
   voucher: Voucher;
+  isAdmin?: boolean;
+  token?: string | null;
+  initialMode?: 'details' | 'add_items';
   onClose: () => void;
   onSuccess: (updated: Voucher) => void;
 }) {
   const currentUser = useAppSelector((s) => s.auth.user);
   const roleInfo = useAppSelector((s) => s.auth.roleInfo);
+  const vStatus = String(voucher.status || '').toLowerCase();
+  const canAddItems = Boolean(
+    isAdmin && !['redeemed', 'fulfilled', 'expired', 'cancelled', 'canceled'].includes(vStatus)
+  );
+  const [editTab, setEditTab] = useState<'details' | 'add_items'>(
+    canAddItems && initialMode === 'add_items' ? 'add_items' : 'details'
+  );
+
+  // ── Tab 1: Basic voucher details ──
   const [senderName, setSenderName] = useState(voucher.sender_data?.name || voucher.sender_details?.name || '');
   const [senderPhone, setSenderPhone] = useState(voucher.sender_data?.phone_number || voucher.sender_details?.phone_number || '');
   const [giftFrom, setGiftFrom] = useState(voucher.gift_from || voucher.sender_data?.name || '');
@@ -953,8 +969,313 @@ function EditVoucherModal({
   const [recipientPhone, setRecipientPhone] = useState(voucher.recipient_phone || voucher.recipient_data?.phone_number || voucher.recipient_details?.phone_number || '');
   const [giftMessage, setGiftMessage] = useState(voucher.gift_message || '');
   const [updateNote, setUpdateNote] = useState('');
+
+  // ── Tab 2: Admin Additional Services / Add-ons / Extra Time (creates a new invoice) ──
+  type CatalogService = {
+    id: string;
+    name: string;
+    base_price?: string | number;
+    price?: string | number;
+    duration_minutes?: number;
+    currency?: string;
+    extra_minutes?: number | string | null;
+    price_for_extra_minutes?: number | string | null;
+    is_packaged_services?: boolean;
+    branches?: Array<{ id?: string; branch_id?: string; service_arrangements?: any[] }>;
+  };
+  type CatalogAddon = {
+    id: string;
+    name: string;
+    description?: string | null;
+    price: number;
+    duration_minutes: number;
+    currency?: string;
+  };
+  type ExtraTimeRates = {
+    has: boolean;
+    mins: number;
+    price: number;
+  };
+  type ServiceDetailBundle = {
+    addons: CatalogAddon[];
+    rates: ExtraTimeRates;
+  };
+
+  const usedServiceIdsSet = useMemo(() => {
+    const s = new Set<string>();
+    (voucher.redemptions ?? []).forEach((r) => {
+      (r.services ?? []).forEach((sv) => {
+        if (sv.service_id) s.add(String(sv.service_id).toLowerCase());
+      });
+    });
+    return s;
+  }, [voucher.redemptions]);
+
+  const existingVoucherServices = useMemo(() => {
+    const arr = Array.isArray(voucher.services) && voucher.services.length > 0
+      ? voucher.services
+      : (voucher.service_id || voucher.service_data?.name)
+      ? [{
+          service_id: voucher.service_id || (voucher.service_data as any)?.id || '',
+          service_data: voucher.service_data || { name: 'Spa Service' },
+        }]
+      : [];
+    return arr.map((sv: any, idx: number) => {
+      const sid = String(sv.service_id || sv.service_data?.id || '').trim();
+      const sname = String(sv.service_data?.name || 'Spa Service');
+      const isUsed = Boolean(sid && usedServiceIdsSet.has(sid.toLowerCase()));
+      return { index: idx, service_id: sid, name: sname, isUsed };
+    });
+  }, [voucher.services, voucher.service_id, voucher.service_data, usedServiceIdsSet]);
+
+  const unredeemedServices = useMemo(
+    () => existingVoucherServices.filter((s) => !s.isUsed),
+    [existingVoucherServices]
+  );
+
+  const [catalogServices, setCatalogServices] = useState<CatalogService[]>([]);
+  const [loadingCatalog, setLoadingCatalog] = useState(false);
+  const [svcSearch, setSvcSearch] = useState('');
+
+  // Cache of loaded full-detail bundles keyed by service_id
+  const [detailCache, setDetailCache] = useState<Record<string, ServiceDetailBundle>>({});
+  const [detailLoadingMap, setDetailLoadingMap] = useState<Record<string, boolean>>({});
+
+  // Existing service selections keyed by service_index
+  const [selectedExistingIdx, setSelectedExistingIdx] = useState<number | ''>(() =>
+    unredeemedServices.length > 0 ? unredeemedServices[0].index : ''
+  );
+  const [existingExtraByIdx, setExistingExtraByIdx] = useState<Record<number, number>>({});
+  const [existingAddonsByIdx, setExistingAddonsByIdx] = useState<Record<number, CatalogAddon[]>>({});
+
+  // New services multi-select (exact MultiSelectDrop pattern)
+  const [selectedNewServices, setSelectedNewServices] = useState<CatalogService[]>([]);
+  const [newSvcExtraById, setNewSvcExtraById] = useState<Record<string, number>>({});
+  const [newSvcAddonsById, setNewSvcAddonsById] = useState<Record<string, CatalogAddon[]>>({});
+  const [additionNotes, setAdditionNotes] = useState('');
+
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const vBranchId = String(voucher.branch_id || voucher.branch_data?.branch_id || '').trim().toLowerCase();
+  const vArrId = String(voucher.service_arrangement_id || (voucher.service_arrangement_data as any)?.id || '').trim().toLowerCase();
+
+  // Extract addons (from detail.addons + branch/arrangement addons) & extra-time rates matching CreateVoucherModal
+  const parseServiceDetail = useCallback(
+    (detail: any, fallbackSvc?: CatalogService | null): ServiceDetailBundle => {
+      const addonMap = new Map<string, CatalogAddon>();
+      const pushAddons = (arr: any) => {
+        if (!Array.isArray(arr)) return;
+        for (const a of arr) {
+          if (!a || typeof a !== 'object') continue;
+          const id = String(a.id ?? a.addon_id ?? '').trim();
+          const price = parseFloat(String(a.price ?? a.addon_price ?? 0)) || 0;
+          if (!id || price <= 0) continue;
+          if (!addonMap.has(id)) {
+            addonMap.set(id, {
+              id,
+              name: String(a.name ?? a.addon_name ?? 'Add-on'),
+              description: a.description ?? a.short_description ?? null,
+              price,
+              duration_minutes: Number(a.duration_minutes ?? a.addon_duration ?? a.duration ?? 0) || 0,
+              currency: a.currency ?? voucher.currency ?? 'KWD',
+            });
+          }
+        }
+      };
+
+      pushAddons(detail?.addons);
+      const branches = Array.isArray(detail?.branches) ? detail.branches : [];
+      const matchedBranch = vBranchId
+        ? branches.find((b: any) => String(b?.id ?? b?.branch_id ?? '').trim().toLowerCase() === vBranchId)
+        : null;
+      const arrs: any[] = [
+        ...(Array.isArray(matchedBranch?.service_arrangements) ? matchedBranch.service_arrangements : []),
+        ...(Array.isArray(detail?.service_arrangements) ? detail.service_arrangements : []),
+      ];
+      if (vArrId) {
+        const matchedArr = arrs.find((a: any) => String(a?.id ?? '').trim().toLowerCase() === vArrId);
+        if (matchedArr) pushAddons(matchedArr.addons);
+      }
+      if (addonMap.size === 0) {
+        arrs.forEach((a: any) => pushAddons(a?.addons));
+      }
+
+      const mins = Number(detail?.extra_minutes ?? fallbackSvc?.extra_minutes ?? 0) || 0;
+      const price = Number(detail?.price_for_extra_minutes ?? fallbackSvc?.price_for_extra_minutes ?? 0) || 0;
+      const fallbackRatePerMin =
+        Number(detail?.price_per_extra_minute ?? detail?.extra_time_price_per_minute ?? 0) || 0;
+      const fallbackPer30 = Number(detail?.extra_time_price ?? 0) || 0;
+
+      let rates: ExtraTimeRates;
+      if (mins > 0 && price > 0) {
+        rates = { has: true, mins, price };
+      } else if (fallbackPer30 > 0) {
+        rates = { has: true, mins: 30, price: fallbackPer30 };
+      } else if (fallbackRatePerMin > 0) {
+        rates = { has: true, mins: 30, price: parseFloat((fallbackRatePerMin * 30).toFixed(3)) };
+      } else {
+        rates = { has: false, mins: 30, price: 0 };
+      }
+
+      return { addons: Array.from(addonMap.values()), rates };
+    },
+    [vBranchId, vArrId, voucher.currency]
+  );
+
+  const loadServiceDetail = useCallback(
+    async (serviceId: string, fallbackSvc?: CatalogService | null) => {
+      if (!serviceId) return;
+      setDetailLoadingMap((m) => ({ ...m, [serviceId]: true }));
+      try {
+        const r = await authedFetch(`/api/v1/services/${serviceId}/full-detail/`, {
+          headers: token ? { Authorization: `Bearer ${token}`, Accept: 'application/json' } : { Accept: 'application/json' },
+        });
+        if (!r.ok) return;
+        const d = await r.json().catch(() => null);
+        if (!d) return;
+        const bundle = parseServiceDetail(d?.data ?? d, fallbackSvc);
+        setDetailCache((prev) => ({ ...prev, [serviceId]: bundle }));
+      } catch {
+        // ignore
+      } finally {
+        setDetailLoadingMap((m) => ({ ...m, [serviceId]: false }));
+      }
+    },
+    [token, parseServiceDetail]
+  );
+
+  // Fetch service catalog when admin opens the Add Items tab
+  useEffect(() => {
+    if (!canAddItems || editTab !== 'add_items' || catalogServices.length > 0) return;
+    let cancelled = false;
+    setLoadingCatalog(true);
+    authedFetch('/api/v1/services/?all=true', {
+      headers: token ? { Authorization: `Bearer ${token}`, Accept: 'application/json' } : { Accept: 'application/json' },
+    })
+      .then((r) => (r.ok ? r.json() : []))
+      .then((data) => {
+        if (cancelled) return;
+        const list = Array.isArray(data) ? data : data?.results ?? data?.data ?? [];
+        const filtered = list.filter((s: any) => {
+          if (s?.is_active === false) return false;
+          if (!vBranchId || !Array.isArray(s?.branches) || s.branches.length === 0) return true;
+          return s.branches.some((b: any) => String(b?.id ?? b?.branch_id ?? '').trim().toLowerCase() === vBranchId);
+        });
+        setCatalogServices(filtered);
+      })
+      .catch(() => {
+        if (!cancelled) setCatalogServices([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingCatalog(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [canAddItems, editTab, catalogServices.length, token, vBranchId]);
+
+  // Load full detail for currently selected existing service
+  useEffect(() => {
+    if (!canAddItems || editTab !== 'add_items' || selectedExistingIdx === '') return;
+    const target = existingVoucherServices.find((s) => s.index === selectedExistingIdx);
+    if (!target?.service_id || detailCache[target.service_id] || detailLoadingMap[target.service_id]) return;
+    void loadServiceDetail(target.service_id);
+  }, [canAddItems, editTab, selectedExistingIdx, existingVoucherServices, detailCache, detailLoadingMap, loadServiceDetail]);
+
+  const handleToggleNewService = (svc: CatalogService) => {
+    const id = String(svc.id);
+    const exists = selectedNewServices.some((x) => String(x.id) === id);
+    if (exists) {
+      setSelectedNewServices((prev) => prev.filter((x) => String(x.id) !== id));
+      setNewSvcExtraById((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      setNewSvcAddonsById((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    } else {
+      setSelectedNewServices((prev) => [...prev, svc]);
+      if (!detailCache[id] && !detailLoadingMap[id]) {
+        void loadServiceDetail(id, svc);
+      }
+    }
+  };
+
+  const calcExtraPrice = (mins: number, rates?: ExtraTimeRates | null): number => {
+    if (!mins || !rates?.has || !rates.mins || !rates.price) return 0;
+    return parseFloat(((mins / rates.mins) * rates.price).toFixed(3));
+  };
+
+  // Build normalized payloads for existing service additions & new services
+  const existingServiceAdditionsPayload = useMemo(() => {
+    const out: Array<{
+      service_index: number;
+      service_id: string | null;
+      service_name: string;
+      addons: CatalogAddon[];
+      extra_time: number;
+      price_for_extra_time: number;
+    }> = [];
+    for (const sv of unredeemedServices) {
+      const addons = existingAddonsByIdx[sv.index] || [];
+      const extraMins = existingExtraByIdx[sv.index] || 0;
+      const bundle = sv.service_id ? detailCache[sv.service_id] : null;
+      const extraPrice = calcExtraPrice(extraMins, bundle?.rates);
+      if (addons.length > 0 || (extraMins > 0 && extraPrice > 0)) {
+        out.push({
+          service_index: sv.index,
+          service_id: sv.service_id || null,
+          service_name: sv.name,
+          addons,
+          extra_time: extraMins,
+          price_for_extra_time: extraPrice,
+        });
+      }
+    }
+    return out;
+  }, [unredeemedServices, existingAddonsByIdx, existingExtraByIdx, detailCache]);
+
+  const newServicesPayload = useMemo(() => {
+    return selectedNewServices.map((svc) => {
+      const id = String(svc.id);
+      const basePrice = parseFloat(String(svc.base_price ?? svc.price ?? 0)) || 0;
+      const addons = newSvcAddonsById[id] || [];
+      const extraMins = newSvcExtraById[id] || 0;
+      const bundle = detailCache[id];
+      const extraPrice = calcExtraPrice(extraMins, bundle?.rates);
+      return {
+        service_id: id,
+        service_name: svc.name,
+        price: basePrice,
+        duration_minutes: Number(svc.duration_minutes ?? 60) || 60,
+        addons,
+        extra_time: extraMins,
+        price_for_extra_time: extraPrice,
+        service_data: svc as Record<string, any>,
+      };
+    });
+  }, [selectedNewServices, newSvcAddonsById, newSvcExtraById, detailCache]);
+
+  const additionalInvoiceTotal = useMemo(() => {
+    let sum = 0;
+    existingServiceAdditionsPayload.forEach((item) => {
+      item.addons.forEach((a) => { sum += a.price; });
+      sum += item.price_for_extra_time;
+    });
+    newServicesPayload.forEach((s) => {
+      sum += s.price;
+      s.addons.forEach((a) => { sum += a.price; });
+      sum += s.price_for_extra_time;
+    });
+    return sum;
+  }, [existingServiceAdditionsPayload, newServicesPayload]);
+
+  const hasQueuedAdditions = existingServiceAdditionsPayload.length > 0 || newServicesPayload.length > 0;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -963,80 +1284,304 @@ function EditVoucherModal({
 
     const actorRole = roleInfo?.role_name || currentUser?.role_name || currentUser?.role || currentUser?.user_type || 'Staff';
     const actorName = currentUser?.name || 'Staff';
+    const commonHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      'X-User-Id': currentUser?.id ? String(currentUser.id) : '',
+      'X-User-Name': encodeURIComponent(actorName),
+      'X-User-Role': encodeURIComponent(actorRole),
+    };
 
     try {
-      const payload: Record<string, any> = {
-        sender_data: {
-          ...(voucher.sender_data || {}),
-          name: senderName.trim(),
-          phone_number: senderPhone.trim(),
-        },
-        recipient_phone: recipientPhone.trim(),
-        gift_to: recipientName.trim() || undefined,
-        recipient_data: {
-          ...(voucher.recipient_data || {}),
-          name: recipientName.trim(),
-          phone_number: recipientPhone.trim(),
-        },
-        gift_message: giftMessage.trim(),
-        gift_from: giftFrom.trim() || senderName.trim(),
-        update_note: updateNote.trim() || undefined,
-        changed_by: currentUser?.id ? String(currentUser.id) : undefined,
-        changed_by_name: actorName,
-        changed_by_role: actorRole,
-        change_by_user_data: currentUser ? {
-          id: String(currentUser.id),
-          name: currentUser.name,
-          role: actorRole,
-          email: currentUser.email || '',
-        } : undefined,
-      };
+      let latestVoucher: Voucher = voucher;
 
-      const res = await authedFetch(`/booknpay/api/v1/vouchers/${voucher.id}/`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-User-Id': currentUser?.id ? String(currentUser.id) : '',
-          'X-User-Name': encodeURIComponent(actorName),
-          'X-User-Role': encodeURIComponent(actorRole),
-        },
-        body: JSON.stringify(payload),
-      });
+      // 1. If on Details tab (or if details changed), PATCH voucher details
+      const detailsChanged =
+        senderName.trim() !== (voucher.sender_data?.name || voucher.sender_details?.name || '').trim() ||
+        senderPhone.trim() !== (voucher.sender_data?.phone_number || voucher.sender_details?.phone_number || '').trim() ||
+        giftFrom.trim() !== (voucher.gift_from || voucher.sender_data?.name || '').trim() ||
+        recipientName.trim() !== (voucher.recipient_data?.name || voucher.recipient_details?.name || '').trim() ||
+        recipientPhone.trim() !== (voucher.recipient_phone || voucher.recipient_data?.phone_number || voucher.recipient_details?.phone_number || '').trim() ||
+        giftMessage.trim() !== (voucher.gift_message || '').trim() ||
+        Boolean(updateNote.trim());
 
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.detail || body.message || `Failed to update voucher (Error ${res.status})`);
+      if (editTab === 'details' || detailsChanged) {
+        const payload: Record<string, any> = {
+          sender_data: {
+            ...(voucher.sender_data || {}),
+            name: senderName.trim(),
+            phone_number: senderPhone.trim(),
+          },
+          recipient_phone: recipientPhone.trim(),
+          gift_to: recipientName.trim() || undefined,
+          recipient_data: {
+            ...(voucher.recipient_data || {}),
+            name: recipientName.trim(),
+            phone_number: recipientPhone.trim(),
+          },
+          gift_message: giftMessage.trim(),
+          gift_from: giftFrom.trim() || senderName.trim(),
+          update_note: updateNote.trim() || undefined,
+          changed_by: currentUser?.id ? String(currentUser.id) : undefined,
+          changed_by_name: actorName,
+          changed_by_role: actorRole,
+          change_by_user_data: currentUser ? {
+            id: String(currentUser.id),
+            name: currentUser.name,
+            role: actorRole,
+            email: currentUser.email || '',
+          } : undefined,
+        };
+
+        const res = await authedFetch(`/booknpay/api/v1/vouchers/${voucher.id}/`, {
+          method: 'PATCH',
+          headers: commonHeaders,
+          body: JSON.stringify(payload),
+        });
+
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          throw new Error(body.detail || body.message || `Failed to update voucher (Error ${res.status})`);
+        }
+
+        const resJson = await res.json();
+        latestVoucher = (resJson?.data && typeof resJson.data === 'object') ? resJson.data : resJson;
       }
 
-      const resJson = await res.json();
-      const updatedVoucher: Voucher = (resJson?.data && typeof resJson.data === 'object') ? resJson.data : resJson;
-      onSuccess(updatedVoucher);
+      // 2. If admin selected new services, add-ons, or extra minutes, create a separate invoice
+      if (canAddItems && hasQueuedAdditions) {
+        const addPayload = {
+          new_services: newServicesPayload,
+          existing_service_additions: existingServiceAdditionsPayload.map((a) => ({
+            service_index: a.service_index,
+            service_id: a.service_id,
+            addons: a.addons,
+            extra_time: a.extra_time,
+            price_for_extra_time: a.price_for_extra_time,
+          })),
+          notes: additionNotes.trim() || updateNote.trim() || undefined,
+          changed_by: currentUser?.id ? String(currentUser.id) : undefined,
+          changed_by_name: actorName,
+          changed_by_role: actorRole,
+        };
+
+        const addRes = await authedFetch(`/booknpay/api/v1/vouchers/${voucher.id}/additional-charges/`, {
+          method: 'POST',
+          headers: commonHeaders,
+          body: JSON.stringify(addPayload),
+        });
+
+        if (!addRes.ok) {
+          const errBody = await addRes.json().catch(() => ({}));
+          throw new Error(errBody.detail || errBody.message || `Failed to add items & create invoice (Error ${addRes.status})`);
+        }
+
+        const addJson = await addRes.json();
+        if (addJson?.voucher && typeof addJson.voucher === 'object') {
+          latestVoucher = addJson.voucher;
+        }
+      } else if (editTab === 'add_items' && !hasQueuedAdditions) {
+        throw new Error('Please select at least one new service, add-on, or extra time before creating the invoice.');
+      }
+
+      invalidateVoucherCaches();
+      onSuccess(latestVoucher);
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to update voucher details');
+      setError(err instanceof Error ? err.message : 'Failed to update voucher');
     } finally {
       setSubmitting(false);
     }
   };
 
+  // Reusable Extra Time selector matching CreateVoucherModal screenshot 1
+  const renderExtraTimeSelector = (
+    rates: ExtraTimeRates | undefined,
+    selectedMins: number,
+    onSelect: (mins: number) => void
+  ) => {
+    if (!rates?.has) return null;
+    const curr = voucher.currency || 'KWD';
+    return (
+      <div>
+        <div className="flex items-center gap-2 mb-2">
+          <Timer className="h-4 w-4 text-muted-foreground/80 shrink-0" />
+          <span className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+            EXTRA TIME
+          </span>
+          <span className="text-[11px] text-muted-foreground/75">
+            ({rates.price.toFixed(3)} {curr} / {rates.mins} min)
+          </span>
+        </div>
+        <div className="grid grid-cols-3 gap-3">
+          {[0, 30, 60].map((mins) => {
+            const active = selectedMins === mins;
+            const p = mins > 0 ? calcExtraPrice(mins, rates) : 0;
+            return (
+              <button
+                key={mins}
+                type="button"
+                onClick={() => onSelect(mins)}
+                className={cn(
+                  'flex flex-col items-center justify-center rounded-2xl border py-2.5 px-3 text-center transition cursor-pointer',
+                  active
+                    ? 'border-[#7C3AED] bg-[#F5F3FF] text-[#7C3AED] ring-1 ring-[#7C3AED]/25 shadow-xs'
+                    : 'border-border/80 bg-card hover:bg-muted/30 text-foreground'
+                )}
+              >
+                <span className="text-sm font-extrabold">
+                  {mins === 0 ? 'None' : `+${mins} min`}
+                </span>
+                {mins > 0 && p > 0 && (
+                  <span className="text-[10px] font-semibold opacity-75 mt-0.5">
+                    +{p.toFixed(3)} {curr}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
+
+  // Reusable Add-ons (Optional) 2-column card grid matching CreateVoucherModal screenshot 3
+  const renderAddonsGrid = (
+    addonsList: CatalogAddon[],
+    selectedAddons: CatalogAddon[],
+    onToggle: (addon: CatalogAddon) => void
+  ) => {
+    if (!addonsList.length) return null;
+    const curr = voucher.currency || 'KWD';
+    const selTotal = selectedAddons.reduce((s, a) => s + a.price, 0);
+    return (
+      <div className="rounded-2xl border border-[#dbcdc2] dark:border-border/70 bg-card p-4 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Package className="h-3.5 w-3.5 text-[#543c30] dark:text-primary shrink-0" />
+            <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#543c30] dark:text-foreground">
+              ADD-ONS (OPTIONAL)
+            </span>
+          </div>
+          {selectedAddons.length > 0 && (
+            <span className="text-xs font-extrabold text-[#543c30] dark:text-primary">
+              {selectedAddons.length} selected • +{selTotal.toFixed(3)} {curr}
+            </span>
+          )}
+        </div>
+        <div className="grid gap-2.5 sm:grid-cols-2">
+          {addonsList.map((addon) => {
+            const checked = selectedAddons.some((a) => a.id === addon.id);
+            return (
+              <button
+                key={addon.id}
+                type="button"
+                role="checkbox"
+                aria-checked={checked}
+                onClick={() => onToggle(addon)}
+                className={cn(
+                  'flex items-start gap-3 rounded-2xl border p-3.5 cursor-pointer transition-all text-left w-full select-none',
+                  checked
+                    ? 'border-[#543c30] bg-[#f5efe9] dark:border-primary dark:bg-primary/10'
+                    : 'border-[#e8ddd7] bg-card hover:border-[#dbcdc2] dark:border-border/60 dark:hover:bg-muted/30'
+                )}
+              >
+                <div
+                  className={cn(
+                    'mt-0.5 h-4 w-4 shrink-0 rounded border-2 grid place-items-center transition',
+                    checked
+                      ? 'bg-[#543c30] border-[#543c30] dark:bg-primary dark:border-primary'
+                      : 'bg-card border-[#dbcdc2] dark:border-border'
+                  )}
+                >
+                  {checked && <Check className="h-2.5 w-2.5 text-white" />}
+                </div>
+                <div className="flex-1 min-w-0">
+                  <p className="text-xs font-extrabold uppercase tracking-tight leading-tight text-[#2c1a12] dark:text-foreground">
+                    {addon.name}
+                  </p>
+                  {addon.description && (
+                    <p className="text-[11px] mt-1 leading-snug line-clamp-3 text-[#8a6f63] dark:text-muted-foreground">
+                      {addon.description}
+                    </p>
+                  )}
+                  <div className="mt-1.5 flex items-center gap-2.5">
+                    {addon.duration_minutes > 0 && (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-[#8a6f63] dark:text-muted-foreground">
+                        <Timer className="h-3 w-3" />
+                        {addon.duration_minutes} min
+                      </span>
+                    )}
+                    <span className="text-[11px] font-extrabold text-[#543c30] dark:text-primary">
+                      +{addon.price.toFixed(3)} {addon.currency || curr}
+                    </span>
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
       <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={onClose} />
-      <div className="relative z-10 w-full max-w-lg overflow-hidden rounded-3xl border border-border bg-card shadow-2xl flex flex-col max-h-[90vh]">
+      <div className="relative z-10 w-full max-w-2xl overflow-hidden rounded-3xl border border-border bg-card shadow-2xl flex flex-col max-h-[90vh]">
         <div className="flex items-center justify-between border-b border-border/50 bg-muted/30 px-6 py-4">
           <div className="flex items-center gap-2.5">
             <div className="grid h-9 w-9 place-items-center rounded-xl bg-primary/10 text-primary">
               <Edit3 className="h-4 w-4" />
             </div>
             <div>
-              <h3 className="font-extrabold text-sm text-foreground">Edit Voucher Details</h3>
-              <p className="text-[11px] text-muted-foreground">Update sender, recipient, and message</p>
+              <h3 className="font-extrabold text-sm text-foreground">Edit Gift Voucher</h3>
+              <p className="text-[11px] text-muted-foreground">
+                {canAddItems
+                  ? 'Update details or add services, add-ons & extra minutes (creates new invoice)'
+                  : 'Update sender, recipient, and message'}
+              </p>
             </div>
           </div>
-          <button onClick={onClose} className="grid h-8 w-8 place-items-center rounded-lg text-muted-foreground hover:bg-muted transition">
+          <button onClick={onClose} className="grid h-8 w-8 place-items-center rounded-lg text-muted-foreground hover:bg-muted transition cursor-pointer">
             <X className="h-4 w-4" />
           </button>
         </div>
+
+        {canAddItems && (
+          <div className="flex items-center gap-1 border-b border-border/40 bg-muted/15 px-6 pt-2">
+            <button
+              type="button"
+              onClick={() => setEditTab('details')}
+              className={cn(
+                'px-3.5 py-2 text-xs font-bold border-b-2 transition -mb-px cursor-pointer',
+                editTab === 'details'
+                  ? 'border-primary text-primary'
+                  : 'border-transparent text-muted-foreground hover:text-foreground'
+              )}
+            >
+              Voucher Details
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditTab('add_items')}
+              className={cn(
+                'px-3.5 py-2 text-xs font-bold border-b-2 transition -mb-px cursor-pointer flex items-center gap-1.5',
+                editTab === 'add_items'
+                  ? 'border-primary text-primary'
+                  : 'border-transparent text-muted-foreground hover:text-foreground'
+              )}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              Add Services / Add-ons / Extra Time
+              {hasQueuedAdditions && (
+                <span className="rounded-full bg-primary px-1.5 py-0.5 text-[10px] text-white font-bold">
+                  {existingServiceAdditionsPayload.length + newServicesPayload.length}
+                </span>
+              )}
+            </button>
+          </div>
+        )}
 
         <form onSubmit={handleSubmit} className="overflow-y-auto flex-1 p-6 space-y-4 text-xs">
           {error && (
@@ -1046,102 +1591,352 @@ function EditVoucherModal({
             </div>
           )}
 
-          {/* From / Sender */}
-          <div className="rounded-2xl border border-border/60 bg-muted/20 p-4 space-y-3">
-            <p className="font-bold uppercase tracking-wider text-[10px] text-primary flex items-center gap-1.5">
-              <User className="h-3 w-3" /> From (Sender Details)
-            </p>
-            <div className="space-y-2">
+          {editTab === 'details' ? (
+            <>
+              {/* From / Sender */}
+              <div className="rounded-2xl border border-border/60 bg-muted/20 p-4 space-y-3">
+                <p className="font-bold uppercase tracking-wider text-[10px] text-primary flex items-center gap-1.5">
+                  <User className="h-3 w-3" /> From (Sender Details)
+                </p>
+                <div className="space-y-2">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-muted-foreground mb-1">Sender Name</label>
+                    <input
+                      type="text"
+                      value={senderName}
+                      onChange={(e) => setSenderName(e.target.value)}
+                      placeholder="e.g. Sarah Smith"
+                      required
+                      className="w-full h-9 rounded-xl border border-border bg-card px-3 text-xs font-medium outline-none focus:border-primary focus:ring-1 focus:ring-primary"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-muted-foreground mb-1">Sender Phone</label>
+                      <input
+                        type="text"
+                        value={senderPhone}
+                        onChange={(e) => setSenderPhone(e.target.value)}
+                        placeholder="e.g. +965 99123456"
+                        className="w-full h-9 rounded-xl border border-border bg-card px-3 text-xs font-medium outline-none focus:border-primary focus:ring-1 focus:ring-primary"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-muted-foreground mb-1">Gift From (Signature)</label>
+                      <input
+                        type="text"
+                        value={giftFrom}
+                        onChange={(e) => setGiftFrom(e.target.value)}
+                        placeholder="e.g. With love, Sarah"
+                        className="w-full h-9 rounded-xl border border-border bg-card px-3 text-xs font-medium outline-none focus:border-primary focus:ring-1 focus:ring-primary"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* To / Recipient */}
+              <div className="rounded-2xl border border-border/60 bg-muted/20 p-4 space-y-3">
+                <p className="font-bold uppercase tracking-wider text-[10px] text-primary flex items-center gap-1.5">
+                  <UserCheck className="h-3 w-3" /> To (Recipient Details)
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-muted-foreground mb-1">Recipient Name</label>
+                    <input
+                      type="text"
+                      value={recipientName}
+                      onChange={(e) => setRecipientName(e.target.value)}
+                      placeholder="e.g. Fatima Al-Ali"
+                      className="w-full h-9 rounded-xl border border-border bg-card px-3 text-xs font-medium outline-none focus:border-primary focus:ring-1 focus:ring-primary"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-muted-foreground mb-1">Recipient Phone</label>
+                    <input
+                      type="text"
+                      value={recipientPhone}
+                      onChange={(e) => setRecipientPhone(e.target.value)}
+                      placeholder="e.g. +965 98765432"
+                      className="w-full h-9 rounded-xl border border-border bg-card px-3 text-xs font-medium outline-none focus:border-primary focus:ring-1 focus:ring-primary"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Gift Message */}
+              <div className="rounded-2xl border border-border/60 bg-muted/20 p-4 space-y-2">
+                <p className="font-bold uppercase tracking-wider text-[10px] text-primary flex items-center gap-1.5">
+                  <MessageSquare className="h-3 w-3" /> Gift Message
+                </p>
+                <textarea
+                  rows={3}
+                  value={giftMessage}
+                  onChange={(e) => setGiftMessage(e.target.value)}
+                  placeholder="Personal message for the recipient..."
+                  className="w-full rounded-xl border border-border bg-card p-3 text-xs font-medium outline-none focus:border-primary focus:ring-1 focus:ring-primary resize-none"
+                />
+              </div>
+
+              {/* Note */}
               <div>
-                <label className="block text-[11px] font-semibold text-muted-foreground mb-1">Sender Name</label>
+                <label className="block text-[11px] font-semibold text-muted-foreground mb-1">Update Reason / Note (Optional)</label>
                 <input
                   type="text"
-                  value={senderName}
-                  onChange={(e) => setSenderName(e.target.value)}
-                  placeholder="e.g. Sarah Smith"
-                  required
+                  value={updateNote}
+                  onChange={(e) => setUpdateNote(e.target.value)}
+                  placeholder="e.g. Customer requested phone number correction"
                   className="w-full h-9 rounded-xl border border-border bg-card px-3 text-xs font-medium outline-none focus:border-primary focus:ring-1 focus:ring-primary"
                 />
               </div>
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="block text-[11px] font-semibold text-muted-foreground mb-1">Sender Phone</label>
+            </>
+          ) : (
+            /* ── TAB 2: ADD SERVICES / ADD-ONS / EXTRA MINUTES (NEW INVOICE) ── */
+            <div className="space-y-4">
+              <div className="rounded-xl border border-amber-300/60 bg-amber-50/70 dark:bg-amber-950/30 p-3 text-[11px] text-amber-800 dark:text-amber-200 flex items-start gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />
+                <span>
+                  Adding services, add-ons, or extra minutes creates a <strong>new separate invoice</strong> and sets this voucher to <strong>Payment Pending</strong>. Once all invoices are paid, the voucher will automatically activate and send SMS/WhatsApp to the recipient.
+                </span>
+              </div>
+
+              {/* A. Add Extra Time / Add-ons to Existing Unredeemed Service */}
+              {unredeemedServices.length > 0 && (() => {
+                const activeTarget = existingVoucherServices.find((s) => s.index === selectedExistingIdx) || unredeemedServices[0];
+                const bundle = activeTarget?.service_id ? detailCache[activeTarget.service_id] : undefined;
+                const isDetailBusy = Boolean(activeTarget?.service_id && detailLoadingMap[activeTarget.service_id]);
+                const curExtraMins = existingExtraByIdx[activeTarget.index] || 0;
+                const curAddons = existingAddonsByIdx[activeTarget.index] || [];
+                return (
+                  <div className="rounded-2xl border border-[#dbcdc2] dark:border-border/60 bg-card p-4 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#e8ddd7] dark:border-border/40">
+                      <p className="font-extrabold uppercase tracking-wider text-[11px] text-[#543c30] dark:text-primary flex items-center gap-1.5">
+                        <Timer className="h-3.5 w-3.5" /> Existing Service Additions
+                      </p>
+                      {unredeemedServices.length > 1 ? (
+                        <select
+                          value={activeTarget.index}
+                          onChange={(e) => setSelectedExistingIdx(Number(e.target.value))}
+                          className="h-8 rounded-xl border border-border bg-muted/20 px-2.5 text-xs font-semibold outline-none focus:border-primary"
+                        >
+                          {unredeemedServices.map((sv) => (
+                            <option key={sv.index} value={sv.index}>
+                              #{sv.index + 1} {sv.name}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span className="text-xs font-bold text-foreground">{activeTarget.name}</span>
+                      )}
+                    </div>
+
+                    {isDetailBusy ? (
+                      <div className="flex items-center gap-2 text-muted-foreground py-2">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading service add-ons &amp; extra time options…
+                      </div>
+                    ) : (
+                      <div className="space-y-4">
+                        {/* 1. Extra Time (exact Screenshot 1 UI) */}
+                        {renderExtraTimeSelector(bundle?.rates, curExtraMins, (mins) =>
+                          setExistingExtraByIdx((prev) => ({ ...prev, [activeTarget.index]: mins }))
+                        )}
+
+                        {/* 2. Add-ons (Optional) (exact Screenshot 3 UI) */}
+                        {renderAddonsGrid(bundle?.addons || [], curAddons, (addon) => {
+                          setExistingAddonsByIdx((prev) => {
+                            const list = prev[activeTarget.index] || [];
+                            const exists = list.some((a) => a.id === addon.id);
+                            return {
+                              ...prev,
+                              [activeTarget.index]: exists
+                                ? list.filter((a) => a.id !== addon.id)
+                                : [...list, addon],
+                            };
+                          });
+                        })}
+
+                        {!bundle?.rates?.has && !(bundle?.addons?.length) && (
+                          <p className="text-xs text-muted-foreground italic">
+                            No extra time or add-on options configured for this service.
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* B. Add New Services (exact Screenshot 2 MultiSelectDrop UI) */}
+              <div className="space-y-3">
+                <div className="flex items-center gap-1.5">
+                  <Scissors className="h-3.5 w-3.5 text-[#543c30] dark:text-primary" />
+                  <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#543c30] dark:text-foreground">
+                    SERVICES
+                  </span>
+                </div>
+
+                <MultiSelectDrop<CatalogService>
+                  items={catalogServices}
+                  selectedIds={selectedNewServices.map((s) => String(s.id))}
+                  getId={(x) => String(x.id)}
+                  search={svcSearch}
+                  onSearch={setSvcSearch}
+                  onToggle={handleToggleNewService}
+                  placeholder="Search and select one or more spa services..."
+                  loading={loadingCatalog}
+                  icon={Scissors}
+                  renderItem={(x, checked) => {
+                    const svcPrice = parseFloat(String(x.base_price ?? x.price ?? 0)) || 0;
+                    const curr = x.currency || voucher.currency || 'KWD';
+                    return (
+                      <div className="flex items-center gap-3 px-3 py-2.5">
+                        <div className="min-w-0 flex-1">
+                          <p className="text-sm font-bold uppercase tracking-tight truncate text-[#2c1a12] dark:text-foreground">
+                            {x.name}
+                          </p>
+                          <p className="text-[11px] text-[#8a6f63] dark:text-muted-foreground">
+                            {[
+                              x.duration_minutes ? `${x.duration_minutes} min` : '',
+                              svcPrice > 0 ? `${svcPrice.toFixed(3)} ${curr}` : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' • ')}
+                          </p>
+                        </div>
+                        {checked && <Check className="h-4 w-4 shrink-0 text-emerald-600" />}
+                      </div>
+                    );
+                  }}
+                />
+
+                {selectedNewServices.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {selectedNewServices.map((x, i) => (
+                      <span
+                        key={x.id}
+                        className="inline-flex items-center gap-1 rounded-full bg-[#f2ede9] text-[#543c30] dark:bg-primary/15 dark:text-primary px-2.5 py-1 text-[11px] font-bold"
+                      >
+                        {i + 1}. {x.name}
+                        <button
+                          type="button"
+                          onClick={() => handleToggleNewService(x)}
+                          aria-label={`Remove ${x.name}`}
+                          className="hover:opacity-75 cursor-pointer"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {/* Per-new-service Extra Time & Add-ons cards */}
+                {selectedNewServices.map((svc) => {
+                  const id = String(svc.id);
+                  const bundle = detailCache[id];
+                  const isBusy = Boolean(detailLoadingMap[id]);
+                  const extraMins = newSvcExtraById[id] || 0;
+                  const chosenAddons = newSvcAddonsById[id] || [];
+                  const basePrice = parseFloat(String(svc.base_price ?? svc.price ?? 0)) || 0;
+                  const extraPrice = calcExtraPrice(extraMins, bundle?.rates);
+                  const addonsSum = chosenAddons.reduce((s, a) => s + a.price, 0);
+                  const totalDur = (Number(svc.duration_minutes ?? 60) || 60) + extraMins + chosenAddons.reduce((s, a) => s + a.duration_minutes, 0);
+                  return (
+                    <div
+                      key={id}
+                      className="rounded-2xl border border-[#dbcdc2] dark:border-border/60 bg-card p-4 space-y-4"
+                    >
+                      <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#e8ddd7] dark:border-border/40">
+                        <p className="text-xs font-extrabold uppercase text-[#2c1a12] dark:text-foreground truncate">
+                          {svc.name}
+                        </p>
+                        <span className="text-xs font-extrabold text-[#543c30] dark:text-primary shrink-0">
+                          {formatAmount(basePrice + extraPrice + addonsSum, voucher.currency)} • {totalDur} min
+                        </span>
+                      </div>
+
+                      {isBusy ? (
+                        <div className="flex items-center gap-2 text-muted-foreground py-1">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading extra time &amp; add-ons…
+                        </div>
+                      ) : (
+                        <div className="space-y-4">
+                          {renderExtraTimeSelector(bundle?.rates, extraMins, (mins) =>
+                            setNewSvcExtraById((prev) => ({ ...prev, [id]: mins }))
+                          )}
+                          {renderAddonsGrid(bundle?.addons || [], chosenAddons, (addon) => {
+                            setNewSvcAddonsById((prev) => {
+                              const list = prev[id] || [];
+                              const exists = list.some((a) => a.id === addon.id);
+                              return {
+                                ...prev,
+                                [id]: exists ? list.filter((a) => a.id !== addon.id) : [...list, addon],
+                              };
+                            });
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* C. New Supplementary Invoice Preview */}
+              {hasQueuedAdditions && (
+                <div className="rounded-2xl border border-violet-300/60 bg-violet-50/50 dark:bg-violet-950/20 p-4 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <p className="font-bold uppercase tracking-wider text-[10px] text-violet-700 dark:text-violet-300">
+                      New Supplementary Invoice Preview
+                    </p>
+                    <span className="font-mono text-sm font-extrabold text-violet-700 dark:text-violet-300">
+                      +{formatAmount(additionalInvoiceTotal, voucher.currency)}
+                    </span>
+                  </div>
+                  <div className="space-y-1.5">
+                    {existingServiceAdditionsPayload.map((item) => (
+                      <div key={`ex-${item.service_index}`} className="rounded-xl bg-card border border-border/40 px-3 py-2 space-y-0.5">
+                        <p className="font-bold text-foreground">On: {item.service_name}</p>
+                        {item.extra_time > 0 && (
+                          <p className="text-[11px] text-muted-foreground">
+                            + Extra Time: {item.extra_time} min ({formatAmount(item.price_for_extra_time, voucher.currency)})
+                          </p>
+                        )}
+                        {item.addons.map((a) => (
+                          <p key={a.id} className="text-[11px] text-muted-foreground">
+                            + Add-on: {a.name} ({formatAmount(a.price, voucher.currency)})
+                          </p>
+                        ))}
+                      </div>
+                    ))}
+                    {newServicesPayload.map((s) => (
+                      <div key={`new-${s.service_id}`} className="rounded-xl bg-card border border-border/40 px-3 py-2 space-y-0.5">
+                        <p className="font-bold text-foreground">
+                          New Service: {s.service_name} ({formatAmount(s.price, voucher.currency)})
+                        </p>
+                        {s.extra_time > 0 && (
+                          <p className="text-[11px] text-muted-foreground">
+                            + Extra Time: {s.extra_time} min ({formatAmount(s.price_for_extra_time, voucher.currency)})
+                          </p>
+                        )}
+                        {s.addons.map((a) => (
+                          <p key={a.id} className="text-[11px] text-muted-foreground">
+                            + Add-on: {a.name} ({formatAmount(a.price, voucher.currency)})
+                          </p>
+                        ))}
+                      </div>
+                    ))}
+                  </div>
                   <input
                     type="text"
-                    value={senderPhone}
-                    onChange={(e) => setSenderPhone(e.target.value)}
-                    placeholder="e.g. +965 99123456"
-                    className="w-full h-9 rounded-xl border border-border bg-card px-3 text-xs font-medium outline-none focus:border-primary focus:ring-1 focus:ring-primary"
+                    value={additionNotes}
+                    onChange={(e) => setAdditionNotes(e.target.value)}
+                    placeholder="Notes for this new invoice (optional)"
+                    className="w-full h-9 rounded-xl border border-border bg-card px-3 text-xs outline-none focus:border-primary"
                   />
                 </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-muted-foreground mb-1">Gift From (Signature)</label>
-                  <input
-                    type="text"
-                    value={giftFrom}
-                    onChange={(e) => setGiftFrom(e.target.value)}
-                    placeholder="e.g. With love, Sarah"
-                    className="w-full h-9 rounded-xl border border-border bg-card px-3 text-xs font-medium outline-none focus:border-primary focus:ring-1 focus:ring-primary"
-                  />
-                </div>
-              </div>
+              )}
             </div>
-          </div>
-
-          {/* To / Recipient */}
-          <div className="rounded-2xl border border-border/60 bg-muted/20 p-4 space-y-3">
-            <p className="font-bold uppercase tracking-wider text-[10px] text-primary flex items-center gap-1.5">
-              <UserCheck className="h-3 w-3" /> To (Recipient Details)
-            </p>
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="block text-[11px] font-semibold text-muted-foreground mb-1">Recipient Name</label>
-                <input
-                  type="text"
-                  value={recipientName}
-                  onChange={(e) => setRecipientName(e.target.value)}
-                  placeholder="e.g. Fatima Al-Ali"
-                  className="w-full h-9 rounded-xl border border-border bg-card px-3 text-xs font-medium outline-none focus:border-primary focus:ring-1 focus:ring-primary"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] font-semibold text-muted-foreground mb-1">Recipient Phone</label>
-                <input
-                  type="text"
-                  value={recipientPhone}
-                  onChange={(e) => setRecipientPhone(e.target.value)}
-                  placeholder="e.g. +965 98765432"
-                  className="w-full h-9 rounded-xl border border-border bg-card px-3 text-xs font-medium outline-none focus:border-primary focus:ring-1 focus:ring-primary"
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* Gift Message */}
-          <div className="rounded-2xl border border-border/60 bg-muted/20 p-4 space-y-2">
-            <p className="font-bold uppercase tracking-wider text-[10px] text-primary flex items-center gap-1.5">
-              <MessageSquare className="h-3 w-3" /> Gift Message
-            </p>
-            <textarea
-              rows={3}
-              value={giftMessage}
-              onChange={(e) => setGiftMessage(e.target.value)}
-              placeholder="Personal message for the recipient..."
-              className="w-full rounded-xl border border-border bg-card p-3 text-xs font-medium outline-none focus:border-primary focus:ring-1 focus:ring-primary resize-none"
-            />
-          </div>
-
-          {/* Note */}
-          <div>
-            <label className="block text-[11px] font-semibold text-muted-foreground mb-1">Update Reason / Note (Optional)</label>
-            <input
-              type="text"
-              value={updateNote}
-              onChange={(e) => setUpdateNote(e.target.value)}
-              placeholder="e.g. Customer requested phone number correction"
-              className="w-full h-9 rounded-xl border border-border bg-card px-3 text-xs font-medium outline-none focus:border-primary focus:ring-1 focus:ring-primary"
-            />
-          </div>
+          )}
 
           <div className="flex gap-2 pt-2 border-t border-border/40">
             <button
@@ -1154,11 +1949,15 @@ function EditVoucherModal({
             </button>
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || (editTab === 'add_items' && !hasQueuedAdditions)}
               className="flex-1 h-10 rounded-xl bg-primary text-white text-xs font-bold hover:bg-primary/90 transition flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
             >
               {submitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
-              <span>Save Changes</span>
+              <span>
+                {hasQueuedAdditions
+                  ? `Create Invoice (+${formatAmount(additionalInvoiceTotal, voucher.currency)})`
+                  : 'Save Changes'}
+              </span>
             </button>
           </div>
         </form>
@@ -1432,6 +2231,14 @@ function VoucherDetailModal({
     paidAt: string | null;
   } | null>(null);
   const [showMakePaymentModal, setShowMakePaymentModal] = useState(false);
+  const [selectedPaymentTarget, setSelectedPaymentTarget] = useState<{
+    amount: number;
+    invoiceId?: string | null;
+    invoiceNumber?: string | null;
+    supplementaryPaymentId?: string | null;
+    allowSplit?: boolean;
+  } | null>(null);
+  const [editModalInitialMode, setEditModalInitialMode] = useState<'details' | 'add_items'>('details');
   const [showRescheduleDeliveryModal, setShowRescheduleDeliveryModal] = useState(false);
   const [invoiceRecord, setInvoiceRecord] = useState<Record<string, any> | null>(null);
 
@@ -1933,25 +2740,51 @@ function VoucherDetailModal({
   const splitInvoicesList: any[] = Array.isArray((voucher.payment_data as any)?.invoices)
     ? (voucher.payment_data as any).invoices
     : [];
+  const hasUnpaidVoucherInvoice = Boolean(
+    splitInvoicesList.some((inv: any) => {
+      const st = String(inv?.status || inv?.payment_status || 'pending').toLowerCase();
+      return !['paid', 'success', 'completed', 'cancelled', 'canceled', 'refunded'].includes(st);
+    }) ||
+    purchasePayments.some((p: any) => {
+      const st = String(p?.status || '').toLowerCase();
+      return ['pending', 'payment_pending', 'initiated', 'not_initiated'].includes(st);
+    })
+  );
   const hasUnpaidSplitInvoice =
     Boolean((voucher.payment_data as any)?.is_split_payment) &&
     (
-      splitInvoicesList.some((inv: any) => !['paid', 'success'].includes(String(inv?.status || inv?.payment_status || 'pending').toLowerCase())) ||
+      hasUnpaidVoucherInvoice ||
       Number((voucher.payment_data as any)?.remaining_amount ?? 0) > 0.001
     );
   const isPartialSplitPayment = Boolean(
     hasUnpaidSplitInvoice ||
+    hasUnpaidVoucherInvoice ||
     (
       String((voucher.payment_data as any)?.status || '').toLowerCase() === 'partial' &&
       Number((voucher.payment_data as any)?.remaining_amount ?? 0) > 0.001
     )
   );
+  const pendingBalanceDue = useMemo(() => {
+    if (splitInvoicesList.length > 0) {
+      const unpaidSum = splitInvoicesList.reduce((acc, inv: any) => {
+        const st = String(inv?.status || inv?.payment_status || 'pending').toLowerCase();
+        if (['paid', 'success', 'completed', 'cancelled', 'canceled', 'refunded'].includes(st)) return acc;
+        return acc + (parseFloat(String(inv?.amount ?? 0)) || 0);
+      }, 0);
+      if (unpaidSum > 0) return unpaidSum;
+    }
+    const rem = Number((voucher.payment_data as any)?.remaining_amount ?? 0);
+    if (rem > 0.001) return rem;
+    return parseFloat(String(voucher.total_amount ?? 0)) || 0;
+  }, [splitInvoicesList, voucher.payment_data, voucher.total_amount]);
 
   const isPaid = Boolean(
+    !hasUnpaidVoucherInvoice &&
     !isPartialSplitPayment &&
     !isPaymentRefunded &&
     !isPaymentPartiallyRefunded &&
     !isPaymentCancelled &&
+    String(voucher.status || '').toLowerCase() !== 'payment_pending' &&
     (
       latestPaymentStatus === 'success' ||
       latestPaymentStatus === 'paid' ||
@@ -2008,10 +2841,13 @@ function VoucherDetailModal({
     const rawStatus = String(voucher.status || '').toLowerCase().trim();
     const isStalePendingStatus = rawStatus === 'payment_pending' || rawStatus === 'pending' || rawStatus === 'created';
     const hasSettledPayment =
-      latestPaymentStatus === 'success' ||
-      latestPaymentStatus === 'paid' ||
-      activePaymentLink?.status === 'paid' ||
-      activePaymentLink?.status === 'success';
+      !hasUnpaidVoucherInvoice &&
+      (
+        latestPaymentStatus === 'success' ||
+        latestPaymentStatus === 'paid' ||
+        activePaymentLink?.status === 'paid' ||
+        activePaymentLink?.status === 'success'
+      );
     if (!isStalePendingStatus || !hasSettledPayment || !voucher.id) return;
     if (reconciledPaidVoucherIdRef.current === voucher.id) return;
     reconciledPaidVoucherIdRef.current = voucher.id;
@@ -2551,10 +3387,25 @@ function VoucherDetailModal({
               {/* Ordered Items & Services */}
               {(Boolean(physicalItems.length) || Boolean(voucher.services?.length) || Boolean(voucher.service_data?.name) || Boolean(voucher.service_id) || Boolean(voucher.addons?.length)) && (
                 <div>
-                  <p className="text-xs font-bold uppercase tracking-wider text-foreground mb-2 flex items-center gap-1.5">
-                    <Package className="h-3.5 w-3.5 text-primary" />
-                    Gift Items
-                  </p>
+                  <div className="flex items-center justify-between gap-2 mb-2">
+                    <p className="text-xs font-bold uppercase tracking-wider text-foreground flex items-center gap-1.5">
+                      <Package className="h-3.5 w-3.5 text-primary" />
+                      Gift Items
+                    </p>
+                    {isAdmin && !isRedeemed && !isVoucherCancelled && !isExpired && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditModalInitialMode('add_items');
+                          setShowEditModal(true);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-primary/30 bg-primary/10 px-2.5 py-1 text-[11px] font-bold text-primary hover:bg-primary/20 transition cursor-pointer"
+                      >
+                        <Sparkles className="h-3 w-3" />
+                        <span>Add Services / Add-ons</span>
+                      </button>
+                    )}
+                  </div>
                   <div className="space-y-3">
                     {/* Physical Products */}
                     {physicalItems.length > 0 && (
@@ -3721,9 +4572,7 @@ function VoucherDetailModal({
                     <p className="font-bold mt-0.5 text-foreground">
                       {isPaid
                         ? formatAmount(0, voucher.currency)
-                        : isPartialSplitPayment && Number((voucher.payment_data as any)?.remaining_amount ?? 0) > 0
-                        ? formatAmount((voucher.payment_data as any).remaining_amount, voucher.currency)
-                        : formatAmount(voucher.total_amount, voucher.currency)}
+                        : formatAmount(pendingBalanceDue, voucher.currency)}
                     </p>
                   </div>
                 </div>
@@ -3799,17 +4648,23 @@ function VoucherDetailModal({
                         },
                       ];
 
-                const isSplitCards = rawCards.length > 1 || Boolean((voucher.payment_data as any)?.is_split_payment);
+                const isSplitCards =
+                  Boolean((voucher.payment_data as any)?.is_split_payment) &&
+                  rawCards.some((c: any) => c?.invoice_role === 'split_payment' || c?.split_leg != null);
 
                 return (
                   <div className="space-y-3">
                     {rawCards.map((card: any, cIdx: number) => {
                       const cInvNum = String(card?.invoice_number || '').trim();
+                      const cInvId = card?.invoice_id ? String(card.invoice_id) : null;
+                      const cPmtId = card?.payment_id ? String(card.payment_id) : null;
                       const cPmtNum = String(card?.payment_number || '').trim();
+                      const cRole = String(card?.invoice_role || 'standard').toLowerCase();
+                      const isSuppCard = cRole === 'additional_service';
                       const cAmt = Number(card?.amount ?? voucher.total_amount ?? 0) || 0;
                       const cCurr = String(card?.currency || voucher.currency || 'KWD');
                       const cStatusRaw = String(card?.status || card?.payment_status || 'pending').toLowerCase();
-                      const cIsPaid = cStatusRaw === 'paid' || cStatusRaw === 'success';
+                      const cIsPaid = cStatusRaw === 'paid' || cStatusRaw === 'success' || cStatusRaw === 'completed';
                       const cIsRefunded = cStatusRaw.includes('refund');
                       const cIsCancelled = cStatusRaw === 'cancelled' || cStatusRaw === 'canceled';
                       const cProv = String(card?.payment_provider || '—');
@@ -3822,7 +4677,7 @@ function VoucherDetailModal({
                           if (cInvNum && l.invoice_number && String(l.invoice_number).trim() === cInvNum) return true;
                           if (card?.split_leg && l.split_leg === Number(card.split_leg)) return true;
                           return false;
-                        }) || (!isSplitCards ? activePaymentLink : null);
+                        }) || (!isSplitCards && !isSuppCard && rawCards.length === 1 ? activePaymentLink : null);
                       const cUrl = String(card?.payment_url || matchedCardLink?.payment_url || '').trim();
                       const txnKey = `v-txn-${cIdx}`;
                       const traceKey = `v-trace-${cIdx}`;
@@ -3842,32 +4697,61 @@ function VoucherDetailModal({
                               <h4 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
                                 Payment Transaction Record
                               </h4>
-                              {isSplitCards && (
+                              {isSuppCard ? (
+                                <span className="rounded-md bg-violet-100 dark:bg-violet-950/50 px-2 py-0.5 text-[10px] font-bold text-violet-700 dark:text-violet-300">
+                                  Additional Charges
+                                </span>
+                              ) : isSplitCards ? (
                                 <span className="rounded-md bg-primary/10 px-2 py-0.5 text-[10px] font-bold text-primary">
                                   Split {card?.split_leg ?? card?.leg ?? cIdx + 1}/2
                                 </span>
-                              )}
+                              ) : rawCards.length > 1 ? (
+                                <span className="rounded-md bg-muted px-2 py-0.5 text-[10px] font-bold text-foreground">
+                                  Original Invoice
+                                </span>
+                              ) : null}
                             </div>
-                            <span
-                              className={cn(
-                                'rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase',
-                                cIsRefunded
-                                  ? 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
-                                  : cIsCancelled
-                                  ? 'bg-zinc-200 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300'
-                                  : cIsPaid
-                                  ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-                                  : 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                            <div className="flex items-center gap-2">
+                              {!cIsPaid && !cIsRefunded && !cIsCancelled && !isVoucherCancelled && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedPaymentTarget({
+                                      amount: cAmt,
+                                      invoiceId: cInvId,
+                                      invoiceNumber: cInvNum || null,
+                                      supplementaryPaymentId: isSuppCard ? cPmtId : null,
+                                      allowSplit: !isSuppCard && rawCards.length === 1,
+                                    });
+                                    setShowMakePaymentModal(true);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1 text-[11px] font-bold text-white shadow-xs transition cursor-pointer"
+                                >
+                                  <CreditCard className="h-3 w-3" />
+                                  <span>Make Payment</span>
+                                </button>
                               )}
-                            >
-                              {cIsRefunded
-                                ? 'REFUNDED'
-                                : cIsCancelled
-                                ? 'CANCELLED'
-                                : cIsPaid
-                                ? 'PAID'
-                                : 'PENDING'}
-                            </span>
+                              <span
+                                className={cn(
+                                  'rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase',
+                                  cIsRefunded
+                                    ? 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
+                                    : cIsCancelled
+                                    ? 'bg-zinc-200 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300'
+                                    : cIsPaid
+                                    ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                    : 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                                )}
+                              >
+                                {cIsRefunded
+                                  ? 'REFUNDED'
+                                  : cIsCancelled
+                                  ? 'CANCELLED'
+                                  : cIsPaid
+                                  ? 'PAID'
+                                  : 'PENDING'}
+                              </span>
+                            </div>
                           </div>
 
                           <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
@@ -4392,7 +5276,7 @@ function VoucherDetailModal({
                   <Calendar className="h-4 w-4" /> Reschedule Delivery
                 </button>
               )}
-              {canRedeem && (
+              {canRedeem && !hasUnpaidVoucherInvoice && (
                 <button
                   type="button"
                   onClick={handleRedeemClick}
@@ -4404,14 +5288,32 @@ function VoucherDetailModal({
             </>
           ) : (
             <>
-              {!isPaid && !isPaymentRefunded && !isPaymentPartiallyRefunded && !isVoucherCancelled && !effectivePaymentUrl && (
+              {!isPaid && !isPaymentRefunded && !isPaymentPartiallyRefunded && !isVoucherCancelled && (!effectivePaymentUrl || hasUnpaidVoucherInvoice) && (
                 <button
                   type="button"
-                  onClick={() => setShowMakePaymentModal(true)}
-                  className="flex-1 flex items-center justify-center gap-2 rounded-xl py-2.5 text-sm font-bold text-white bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 shadow-sm transition active:scale-[0.98]"
+                  onClick={() => {
+                    const firstPending = splitInvoicesList.find((inv: any) => {
+                      const st = String(inv?.status || inv?.payment_status || 'pending').toLowerCase();
+                      return !['paid', 'success', 'completed', 'cancelled', 'canceled', 'refunded'].includes(st);
+                    });
+                    if (firstPending) {
+                      const isSupp = String(firstPending?.invoice_role || '').toLowerCase() === 'additional_service';
+                      setSelectedPaymentTarget({
+                        amount: parseFloat(String(firstPending?.amount ?? voucher.total_amount ?? 0)) || 0,
+                        invoiceId: firstPending?.invoice_id ? String(firstPending.invoice_id) : null,
+                        invoiceNumber: firstPending?.invoice_number ? String(firstPending.invoice_number) : null,
+                        supplementaryPaymentId: isSupp && firstPending?.payment_id ? String(firstPending.payment_id) : null,
+                        allowSplit: !isSupp && splitInvoicesList.length <= 1,
+                      });
+                    } else {
+                      setSelectedPaymentTarget(null);
+                    }
+                    setShowMakePaymentModal(true);
+                  }}
+                  className="flex-1 flex items-center justify-center gap-2 rounded-xl py-2.5 text-sm font-bold text-white bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 shadow-sm transition active:scale-[0.98] cursor-pointer"
                 >
                   <CreditCard className="h-4 w-4" />
-                  <span>Generate Payment Link</span>
+                  <span>{hasUnpaidVoucherInvoice ? 'Pay Pending Invoice' : 'Generate Payment Link'}</span>
                 </button>
               )}
             </>
@@ -4525,7 +5427,8 @@ function VoucherDetailModal({
           isOpen={showMakePaymentModal}
           onClose={() => {
             setShowMakePaymentModal(false);
-            if (isPending) {
+            setSelectedPaymentTarget(null);
+            if (isPending || hasUnpaidVoucherInvoice) {
               void refreshVoucher();
             }
           }}
@@ -4533,9 +5436,12 @@ function VoucherDetailModal({
           targetId={voucher.id}
           targetNumber={voucher.voucher_number}
           targetLabel="Voucher No:"
-          amount={voucher.total_amount}
+          invoiceId={selectedPaymentTarget?.invoiceId ?? null}
+          invoiceNumber={selectedPaymentTarget?.invoiceNumber ?? null}
+          supplementaryPaymentId={selectedPaymentTarget?.supplementaryPaymentId ?? null}
+          amount={selectedPaymentTarget ? selectedPaymentTarget.amount : voucher.total_amount}
           currency={voucher.currency}
-          allowSplitPayment={true}
+          allowSplitPayment={selectedPaymentTarget ? Boolean(selectedPaymentTarget.allowSplit) : true}
           customerName={voucher.sender_data?.name || voucher.sender_details?.name || voucher.recipient_data?.name || 'Customer'}
           customerPhone={senderPhone || recipientPhone}
           onPaymentSuccess={() => {
@@ -4544,6 +5450,7 @@ function VoucherDetailModal({
           onSuccess={() => {
             void refreshVoucher();
             setShowMakePaymentModal(false);
+            setSelectedPaymentTarget(null);
           }}
         />
       )}
@@ -4552,9 +5459,16 @@ function VoucherDetailModal({
       {showEditModal && (
         <EditVoucherModal
           voucher={voucher}
-          onClose={() => setShowEditModal(false)}
+          isAdmin={isAdmin}
+          token={token}
+          initialMode={editModalInitialMode}
+          onClose={() => {
+            setShowEditModal(false);
+            setEditModalInitialMode('details');
+          }}
           onSuccess={(updated) => {
             setVoucher(updated);
+            void refreshVoucher();
             onRefresh?.();
           }}
         />
