@@ -7482,6 +7482,7 @@ export default function GiftVouchersPage() {
           phone_number: phone.trim(),
           recipient_name: recipientName || 'Valued Guest',
           sender_name: senderName,
+          gift_message: shareVoucher?.gift_message || '',
           secret_code: shareVoucher?.secret_code || code,
           public_token: publicToken,
           gift_card_url: giftCardUrl,
