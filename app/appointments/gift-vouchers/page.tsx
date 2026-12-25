@@ -7055,7 +7055,7 @@ interface ShareVoucherModalProps {
   voucher: Voucher;
   channel?: 'sms' | 'whatsapp';
   onClose: () => void;
-  onSend: (message: string, recipientName: string, channel: 'sms' | 'whatsapp') => void;
+  onSend: (message: string, recipientName: string, channel: 'sms' | 'whatsapp') => Promise<void> | void;
 }
 
 function ShareVoucherModal({ voucher, channel = 'whatsapp', onClose, onSend }: ShareVoucherModalProps) {
@@ -7085,6 +7085,7 @@ function ShareVoucherModal({ voucher, channel = 'whatsapp', onClose, onSend }: S
   const [message, setMessage] = useState(() => buildVoucherShareMessage(voucher));
   const [copied, setCopied] = useState(false);
   const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
 
   const handleCopy = async () => {
     try {
@@ -7096,12 +7097,16 @@ function ShareVoucherModal({ voucher, channel = 'whatsapp', onClose, onSend }: S
     }
   };
 
-  const handleSend = () => {
+  const handleSend = async () => {
     setSending(true);
-    setTimeout(() => {
+    setSendError(null);
+    try {
+      await onSend(message, recipientName, channel);
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : 'Failed to send reminder message');
+    } finally {
       setSending(false);
-      onSend(message, recipientName, channel);
-    }, 250);
+    }
   };
 
   return (
@@ -7227,6 +7232,13 @@ function ShareVoucherModal({ voucher, channel = 'whatsapp', onClose, onSend }: S
               <span>Characters: {message.length}</span>
               <span>Recipient: {recipientPhone || 'No phone number'}</span>
             </div>
+
+            {sendError && (
+              <div className="flex items-center gap-2 rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span>{sendError}</span>
+              </div>
+            )}
           </div>
         </div>
 
@@ -7437,7 +7449,7 @@ export default function GiftVouchersPage() {
     setCopyAlert({ voucherCode: code, url: text });
   }, []);
 
-  const handleSendReminder = useCallback((msg: string, recipientName: string, channel: 'sms' | 'whatsapp') => {
+  const handleSendReminder = useCallback(async (msg: string, recipientName: string, channel: 'sms' | 'whatsapp') => {
     const code = shareVoucher?.secret_code || shareVoucher?.voucher_number || shareVoucher?.id.slice(0, 8) || 'Voucher';
     const phone =
       shareVoucher?.recipient_phone ||
@@ -7446,8 +7458,43 @@ export default function GiftVouchersPage() {
       '';
 
     if (channel === 'whatsapp') {
-      const waUrl = whatsappShareUrl(phone, msg);
-      window.open(waUrl, '_blank', 'noopener,noreferrer');
+      if (!phone.trim()) {
+        throw new Error('Recipient phone number is missing.');
+      }
+      const senderName =
+        shareVoucher?.gift_from ||
+        shareVoucher?.sender_data?.name ||
+        shareVoucher?.sender_details?.name ||
+        'USH Spa';
+      const publicToken = shareVoucher?.public_token || '';
+      const giftCardUrl = publicToken
+        ? `${(process.env.USHWEB || 'https://ushwellness.com').replace(/\/+$/, '')}/gift/${publicToken}`
+        : '';
+
+      const res = await authedFetch('/api/v1/whatsapp/voucher-reminder', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          phone_number: phone.trim(),
+          recipient_name: recipientName || 'Valued Guest',
+          sender_name: senderName,
+          secret_code: shareVoucher?.secret_code || code,
+          public_token: publicToken,
+          gift_card_url: giftCardUrl,
+          message: msg,
+          voucher_id: shareVoucher?.id || null,
+          voucher_number: shareVoucher?.voucher_number || null,
+          use_template: true,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.detail || data?.message || `Failed to send WhatsApp message (${res.status})`);
+      }
     } else if (channel === 'sms') {
       const smsUri = smsShareUrl(phone, msg);
       window.location.href = smsUri;
@@ -7459,7 +7506,7 @@ export default function GiftVouchersPage() {
       voucherCode: code,
       channel,
     });
-  }, [shareVoucher]);
+  }, [shareVoucher, token]);
 
   const handleOpenReschedule = useCallback((voucher: Voucher, bookingId?: string, bookingData?: any) => {
     const bId = bookingId || voucher.redeemed_booking_id || voucher.booking_id || voucher.booking_data?.id;
