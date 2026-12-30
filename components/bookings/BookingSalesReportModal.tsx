@@ -223,7 +223,13 @@ export function BookingSalesReportModal({ period, restrictedBranchId, restricted
     const tId = String(restrictedBranchId ?? '').trim().toLowerCase();
     const tName = String(restrictedBranchName ?? '').trim().toLowerCase();
     return bookings.filter((b) => {
-      const k = dateKey(b.appointment_start || b.created_at);
+      const raw = (b.raw ?? {}) as Record<string, unknown>;
+      const isCompleted = norm(b.status) === 'completed';
+      const k = dateKey(
+        isCompleted && raw.completed_at
+          ? String(raw.completed_at)
+          : (b.appointment_start || b.created_at),
+      );
       if (!k || k < from || k > to) return false;
       const sg = statusGroup(b);
       if (!sg || !statuses.has(sg)) return false;

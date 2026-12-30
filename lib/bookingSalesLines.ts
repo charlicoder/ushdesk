@@ -163,14 +163,21 @@ export function round3(n: number): number {
 
 export function expandCompletedBookings(bookings: Booking[]): SalesLineRow[] {
   const rows: SalesLineRow[] = [];
+  const seenBookingIds = new Set<string>();
 
   for (const b of bookings) {
+    const bIdKey = String(b.id ?? '').trim();
+    if (bIdKey) {
+      if (seenBookingIds.has(bIdKey)) continue;
+      seenBookingIds.add(bIdKey);
+    }
     if (String(b.status ?? '').toLowerCase().trim() !== 'completed') continue;
     const payStatus = String(b.payment_status ?? (b.raw as Record<string, any> | undefined)?.payment_status ?? '').toLowerCase().trim();
     if (payStatus !== 'success') continue;
 
     const raw = (b.raw ?? {}) as Record<string, any>;
-    const dIso = dateKey(b.appointment_start || b.created_at);
+    const completedAtRaw = raw.completed_at || (b as any).completed_at || null;
+    const dIso = completedAtRaw ? dateKey(String(completedAtRaw)) : '';
     const dateDisplay = fmtSlashDate(dIso);
     const docNo = String(b.booking_number || b.payment_number || b.id.slice(0, 8));
     const client = String(b.customer_name || 'Guest').trim();

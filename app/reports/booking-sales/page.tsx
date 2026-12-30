@@ -35,7 +35,7 @@ interface BookingSalesReportField {
 
 const BOOKING_SALES_REPORT_FIELDS: BookingSalesReportField[] = [
   // General
-  { id: 'date', label: 'Date', category: 'General', defaultSelected: true },
+  { id: 'date', label: 'Completed At', category: 'General', defaultSelected: true },
   { id: 'document', label: 'Document / Booking #', category: 'General', defaultSelected: true },
   { id: 'branch_name', label: 'Branch', category: 'General', defaultSelected: true },
   { id: 'item_label', label: 'Item Category', category: 'General', defaultSelected: true },
@@ -305,6 +305,7 @@ export default function BookingSalesReportPage() {
           page_size: '100',
           status: 'completed',
           payment_status: 'success',
+          date_field: 'completed_at',
           from_date: startIso,
           to_date: endIso,
         });
@@ -320,7 +321,16 @@ export default function BookingSalesReportPage() {
         if (!Array.isArray(list) || list.length < 100) break;
       }
 
-      setBookings(all.map((r) => normalise(r)));
+      // Deduplicate bookings by id across pages (guards against page-boundary duplicates)
+      const deduped: Booking[] = [];
+      const seenIds = new Set<string>();
+      for (const r of all) {
+        const nb = normalise(r);
+        if (nb.id && seenIds.has(nb.id)) continue;
+        if (nb.id) seenIds.add(nb.id);
+        deduped.push(nb);
+      }
+      setBookings(deduped);
       setGeneratedAt(new Date());
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load booking sales report');
@@ -367,7 +377,7 @@ export default function BookingSalesReportPage() {
     const brSet = new Set(filters.branches.map((b) => b.toLowerCase()));
 
     return allRows.filter((r) => {
-      if (r.dateIso && (r.dateIso < startIso || r.dateIso > endIso)) return false;
+      if (!r.dateIso || r.dateIso < startIso || r.dateIso > endIso) return false;
       if (catSet.size > 0 && !catSet.has(r.itemCategory)) return false;
       if (paySet.size > 0 && !paySet.has(r.paymentType)) return false;
       if (brSet.size > 0 && !brSet.has(r.branchName.toLowerCase())) return false;
@@ -541,7 +551,7 @@ export default function BookingSalesReportPage() {
       case 'voucher_number': return String(raw.voucher_data?.voucher_number || raw.voucher_number || '—');
       case 'created_by': return String(raw.created_by_user_data?.name || raw.created_by_name || raw.created_by_user || '—');
       case 'completed_at': {
-        const comp = raw.completed_at || b.appointment_end || b.appointment_start;
+        const comp = raw.completed_at || (b as any).completed_at;
         return comp ? fmtSlashDate(dateKey(String(comp))) : '—';
       }
       default: return '—';
@@ -949,7 +959,7 @@ export default function BookingSalesReportPage() {
                     className="h-4 w-4 rounded border-[#CCCCCC] accent-primary cursor-pointer align-middle"
                   />
                 </th>
-                <th className="py-2 px-2.5 whitespace-nowrap">Date</th>
+                <th className="py-2 px-2.5 whitespace-nowrap">Completed At</th>
                 <th className="py-2 px-2.5 whitespace-nowrap">Document</th>
                 <th className="py-2 px-2.5 whitespace-nowrap">Client</th>
                 <th className="py-2 px-2.5 whitespace-nowrap">Staff / Therapists</th>
