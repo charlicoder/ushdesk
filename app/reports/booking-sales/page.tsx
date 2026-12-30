@@ -66,6 +66,7 @@ const BOOKING_SALES_REPORT_FIELDS: BookingSalesReportField[] = [
   { id: 'client', label: 'Client Name', category: 'Parties', defaultSelected: true },
   { id: 'client_phone', label: 'Client Phone', category: 'Parties', defaultSelected: false },
   { id: 'voucher_number', label: 'Voucher Number', category: 'Parties', defaultSelected: false },
+  { id: 'voucher_activation_date', label: 'Voucher Activation Date', category: 'Parties', defaultSelected: false },
 
   // Audit
   { id: 'created_by', label: 'Created By', category: 'Audit', defaultSelected: false },
@@ -262,9 +263,11 @@ export default function BookingSalesReportPage() {
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [exportFormat, setExportFormat] = useState<ExportReportFormat>('xlsx');
   const [exportScope, setExportScope] = useState<'all' | 'selected'>('all');
+  const [exporting, setExporting] = useState(false);
   const [selectedFieldIds, setSelectedFieldIds] = useState<Set<string>>(
     () => new Set(BOOKING_SALES_REPORT_FIELDS.filter((f) => f.defaultSelected).map((f) => f.id)),
   );
+  const voucherActivationCacheRef = React.useRef<Record<string, string>>({});
 
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [branchOptions, setBranchOptions] = useState<string[]>([]);
@@ -520,7 +523,11 @@ export default function BookingSalesReportPage() {
     });
   };
 
-  const getRowFieldValue = (r: SalesLineRow, fieldId: string): string => {
+  const getRowFieldValue = (
+    r: SalesLineRow,
+    fieldId: string,
+    voucherActivationMap?: Record<string, string>,
+  ): string => {
     const b = r.booking;
     const raw = (b.raw ?? {}) as Record<string, any>;
     switch (fieldId) {
@@ -549,6 +556,15 @@ export default function BookingSalesReportPage() {
       case 'client': return r.client;
       case 'client_phone': return String(b.customer_phone || raw.customer_data?.phone_number || raw.customer_phone || '—');
       case 'voucher_number': return String(raw.voucher_data?.voucher_number || raw.voucher_number || '—');
+      case 'voucher_activation_date': {
+        const vid = String(raw.voucher_id || raw.gift_voucher_id || raw.voucher_data?.id || '').trim();
+        const actRaw =
+          raw.voucher_data?.activation_datetime ||
+          raw.voucher_data?.activated_at ||
+          (vid ? voucherActivationMap?.[vid] : null) ||
+          null;
+        return actRaw ? fmtSlashDate(dateKey(String(actRaw))) : '—';
+      }
       case 'created_by': return String(raw.created_by_user_data?.name || raw.created_by_name || raw.created_by_user || '—');
       case 'completed_at': {
         const comp = raw.completed_at || (b as any).completed_at;
@@ -559,7 +575,7 @@ export default function BookingSalesReportPage() {
   };
 
   // Generate XLSX / CSV Report
-  const handleGenerateReport = () => {
+  const handleGenerateReport = async () => {
     const activeFields = BOOKING_SALES_REPORT_FIELDS.filter((f) => selectedFieldIds.has(f.id));
     if (activeFields.length === 0) return;
 
@@ -569,55 +585,95 @@ export default function BookingSalesReportPage() {
         : filteredRows;
     if (targetRows.length === 0) return;
 
-    const nowStr = new Date().toISOString().slice(0, 10);
+    setExporting(true);
+    try {
+      // If Voucher Activation Date is selected, backfill any voucher IDs missing activation_datetime
+      const activationMap: Record<string, string> = { ...voucherActivationCacheRef.current };
+      if (selectedFieldIds.has('voucher_activation_date')) {
+        const missingIds = Array.from(
+          new Set(
+            targetRows
+              .map((r) => {
+                const raw = (r.booking.raw ?? {}) as Record<string, any>;
+                const vid = String(raw.voucher_id || raw.gift_voucher_id || raw.voucher_data?.id || '').trim();
+                const hasInline = Boolean(raw.voucher_data?.activation_datetime || raw.voucher_data?.activated_at);
+                return vid && !hasInline && !activationMap[vid] ? vid : '';
+              })
+              .filter(Boolean),
+          ),
+        );
+        // Fetch in small parallel chunks of 8
+        for (let i = 0; i < missingIds.length; i += 8) {
+          const chunk = missingIds.slice(i, i + 8);
+          await Promise.all(
+            chunk.map(async (vid) => {
+              try {
+                const res = await authedFetch(`/booknpay/api/v1/vouchers/${vid}/`);
+                if (!res.ok) return;
+                const json = await res.json().catch(() => ({}));
+                const vObj = (json?.data && typeof json.data === 'object') ? json.data : json;
+                const act = vObj?.activation_datetime || vObj?.activated_at;
+                if (act) {
+                  activationMap[vid] = String(act);
+                  voucherActivationCacheRef.current[vid] = String(act);
+                }
+              } catch {
+                // ignore individual fetch failure
+              }
+            }),
+          );
+        }
+      }
 
-    if (exportFormat === 'csv') {
-      const esc = (v: unknown) => {
-        const s = String(v ?? '');
-        return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-      };
-      const lines = [
-        activeFields.map((f) => esc(f.label)).join(','),
-        ...targetRows.map((r) => activeFields.map((f) => esc(getRowFieldValue(r, f.id))).join(',')),
-      ];
-      const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.setAttribute('href', url);
-      link.setAttribute('download', `ushspa_booking_sales_report_${startIso}_to_${endIso}_${nowStr}.csv`);
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
-    } else {
-      const escXml = (s: string) =>
-        s
-          .replace(/&/g, '&amp;')
-          .replace(/</g, '&lt;')
-          .replace(/>/g, '&gt;')
-          .replace(/"/g, '&quot;')
-          .replace(/'/g, '&apos;');
+      const nowStr = new Date().toISOString().slice(0, 10);
 
-      const headerXml = activeFields
-        .map((f) => `<Cell ss:StyleID="Header"><Data ss:Type="String">${escXml(f.label)}</Data></Cell>`)
-        .join('');
+      if (exportFormat === 'csv') {
+        const esc = (v: unknown) => {
+          const s = String(v ?? '');
+          return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+        };
+        const lines = [
+          activeFields.map((f) => esc(f.label)).join(','),
+          ...targetRows.map((r) => activeFields.map((f) => esc(getRowFieldValue(r, f.id, activationMap))).join(',')),
+        ];
+        const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.setAttribute('href', url);
+        link.setAttribute('download', `ushspa_booking_sales_report_${startIso}_to_${endIso}_${nowStr}.csv`);
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        URL.revokeObjectURL(url);
+      } else {
+        const escXml = (s: string) =>
+          s
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&apos;');
 
-      const rowsXml = targetRows
-        .map((r) => {
-          const cells = activeFields
-            .map((f) => {
-              const val = getRowFieldValue(r, f.id);
-              const isNum = Boolean(f.numeric) && /^-?\d+(\.\d+)?$/.test(val);
-              const type = isNum ? 'Number' : 'String';
-              const style = isNum ? 'Number' : 'Data';
-              return `<Cell ss:StyleID="${style}"><Data ss:Type="${type}">${escXml(val)}</Data></Cell>`;
-            })
-            .join('');
-          return `<Row>${cells}</Row>`;
-        })
-        .join('\n');
+        const headerXml = activeFields
+          .map((f) => `<Cell ss:StyleID="Header"><Data ss:Type="String">${escXml(f.label)}</Data></Cell>`)
+          .join('');
 
-      const xmlContent = `<?xml version="1.0" encoding="UTF-8"?>
+        const rowsXml = targetRows
+          .map((r) => {
+            const cells = activeFields
+              .map((f) => {
+                const val = getRowFieldValue(r, f.id, activationMap);
+                const isNum = Boolean(f.numeric) && /^-?\d+(\.\d+)?$/.test(val);
+                const type = isNum ? 'Number' : 'String';
+                const style = isNum ? 'Number' : 'Data';
+                return `<Cell ss:StyleID="${style}"><Data ss:Type="${type}">${escXml(val)}</Data></Cell>`;
+              })
+              .join('');
+            return `<Row>${cells}</Row>`;
+          })
+          .join('\n');
+
+        const xmlContent = `<?xml version="1.0" encoding="UTF-8"?>
 <?mso-application progid="Excel.Sheet"?>
 <Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
  xmlns:o="urn:schemas-microsoft-com:office:office"
@@ -659,18 +715,21 @@ export default function BookingSalesReportPage() {
  </Worksheet>
 </Workbook>`;
 
-      const blob = new Blob([xmlContent], { type: 'application/vnd.ms-excel;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.setAttribute('href', url);
-      link.setAttribute('download', `ushspa_booking_sales_report_${startIso}_to_${endIso}_${nowStr}.xls`);
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
-    }
+        const blob = new Blob([xmlContent], { type: 'application/vnd.ms-excel;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.setAttribute('href', url);
+        link.setAttribute('download', `ushspa_booking_sales_report_${startIso}_to_${endIso}_${nowStr}.xls`);
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        URL.revokeObjectURL(url);
+      }
 
-    setExportModalOpen(false);
+      setExportModalOpen(false);
+    } finally {
+      setExporting(false);
+    }
   };
 
   // Last month preset
@@ -1630,12 +1689,12 @@ export default function BookingSalesReportPage() {
                   </button>
                   <button
                     type="button"
-                    disabled={selectedFieldIds.size === 0 || targetCount === 0}
-                    onClick={handleGenerateReport}
+                    disabled={exporting || selectedFieldIds.size === 0 || targetCount === 0}
+                    onClick={() => void handleGenerateReport()}
                     className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 px-5 py-2 text-xs font-bold text-white shadow-xs transition cursor-pointer"
                   >
-                    <Download className="h-3.5 w-3.5" />
-                    <span>Export {exportFormat.toUpperCase()}</span>
+                    {exporting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+                    <span>{exporting ? 'Exporting…' : `Export ${exportFormat.toUpperCase()}`}</span>
                   </button>
                 </div>
               </div>
